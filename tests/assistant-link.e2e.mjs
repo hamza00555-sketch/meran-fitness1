@@ -1,0 +1,343 @@
+#!/usr/bin/env node
+// End to end for «ربط المساعد», on this machine only, with made-up data.
+//
+//   VITE_ASSISTANT_LINK=1 npm run build && node tests/assistant-link.e2e.mjs
+//   npm run build && ASSISTANT_LINK=off node tests/assistant-link.e2e.mjs
+//
+// The app is served with the link's server on one origin
+// (scripts/assistant-link-dev.mjs); the store is the real schema.sql in
+// an in-process Postgres. Nothing is created on any account and nothing
+// leaves the machine.
+//
+// A stand-in plays the assistant: it does exactly what ChatGPT does with
+// a custom MCP server that asks for OAuth — discovers the server from the
+// 401, registers, opens Meran's consent page in its own browser, and
+// calls the two tools. It is NOT ChatGPT, and this run says nothing about
+// whether Hamza's plan lets him add the server there.
+//
+// What it answers:
+//   on   · the button is at الإعدادات › الخصوصية › ربط المساعد and nowhere else
+//        · nothing is sent before he confirms
+//        · a workout saved from the session screen reaches the assistant
+//          with no step by hand, in the shared shape only
+//        · «إلغاء الربط» stops the reading at once
+//        · saving a workout is what it always was
+//   off  · a build without the switch has no «الخصوصية» row and makes no
+//          request to the link's server, ever
+
+import { chromium, devices } from '/opt/node22/lib/node_modules/playwright/index.mjs'
+import { createHash, randomBytes } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { APP_VERSION, ACHIEVEMENTS } from '../src/constants.js'
+import { SHARED_KEYS } from '../server/assistant-link/shape.js'
+import { startDevServer } from '../scripts/assistant-link-dev.mjs'
+
+const MODE = process.env.ASSISTANT_LINK === 'off' ? 'off' : 'on'
+const PORT = Number(process.env.PORT || 5331)
+const OUT = process.env.OUT || '/tmp/meran-assistant-link-e2e'
+mkdirSync(OUT, { recursive: true })
+// Where the stand-in assistant takes its OAuth answer. Never served: the
+// browser's request to it is caught and read.
+const CALLBACK = 'http://127.0.0.1:5399/dot/callback'
+
+const results = []
+const ok = (name, cond, extra = '') => { results.push([name, !!cond, extra]); if (!cond) console.log(`  ✗ ${name}${extra ? ` — ${extra}` : ''}`) }
+
+const dev = await startDevServer({ port: PORT, extraRedirects: [CALLBACK] })
+const APP = `${dev.origin}/`
+const browser = await chromium.launch()
+
+const OLD = {
+  id: Date.UTC(2026, 10, 3), date: new Date(2026, 10, 3, 18).toISOString(), duration: 2700, name: 'Pull — قديم',
+  exercises: [{ id: 'o', muscle: 'Back', name: 'Lat Pulldown', sets: [{ weight: '55', reps: '10', done: true }] }],
+}
+const ACTIVE = () => ({
+  id: Date.now() - 5 * 60000, date: new Date().toISOString(), name: 'Push — حصة وهمية', notes: 'ملاحظة خاصة ما تطلع',
+  exercises: [
+    { id: 'a', muscle: 'Chest', name: 'Hammer Strength Machine Bench Press',
+      sets: [{ weight: '75', reps: '12', done: false }, { weight: '75', reps: '12', done: false }] },
+    { id: 'b', muscle: 'Shoulders', name: 'Machine Shoulder Press', sets: [{ weight: '40', reps: '12', done: false }] },
+  ],
+})
+const SEED = {
+  hf_sessions: [OLD], hf_profile: { name: 'حمزة', weight: 82 }, hf_onboarded: true, hf_pack_prompted: true,
+  hf_seen_version: '2.2', meran_seen_version: APP_VERSION, hf_weights_reset_v2: true,
+  hf_unlocked: ACHIEVEMENTS.map(a => a.id), hf_xp: 4200,
+}
+
+async function phone() {
+  const ctx = await browser.newContext({ ...devices['iPhone 13'], timezoneId: 'Asia/Riyadh', locale: 'ar', serviceWorkers: 'block' })
+  await ctx.route(u => u.pathname.startsWith('/pack/'), r => r.abort())
+  await ctx.addInitScript((seed) => {
+    if (sessionStorage.getItem('seeded')) return
+    sessionStorage.setItem('seeded', '1')
+    for (const [k, v] of Object.entries(seed)) localStorage.setItem(k, JSON.stringify(v))
+  }, SEED)
+  const page = await ctx.newPage()
+  const errors = []
+  const calls = []      // every request the app makes to the link's server
+  page.on('pageerror', e => errors.push(String(e)))
+  page.on('request', r => {
+    const u = new URL(r.url())
+    if (u.pathname.startsWith('/api/') || u.pathname === '/mcp' || u.pathname.startsWith('/.well-known/')) {
+      calls.push({ method: r.method(), path: u.pathname + u.search, body: r.postData() })
+    }
+  })
+  return { ctx, page, errors, calls }
+}
+const settle = (page, ms = 600) => page.waitForTimeout(ms)
+const openSettings = async (page) => { await page.locator('button[aria-label="الإعدادات"]').first().click(); await settle(page) }
+const stored = (page, key) => page.evaluate((k) => JSON.parse(localStorage.getItem(k)), key)
+
+// A workout saved the way he saves one: the session screen, set by set, then «إنهاء».
+async function saveWorkout(page) {
+  await page.evaluate((a) => localStorage.setItem('hf_active', JSON.stringify(a)), ACTIVE())
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.locator('[data-testid="session"]').waitFor({ timeout: 10000 })
+  await settle(page, 700)
+  const done = page.getByRole('button', { name: /تمّت المجموعة/ })
+  for (let i = 0; i < 3; i++) {
+    await done.click()
+    await settle(page, 500)
+    // The rest between sets, skipped the way he would.
+    await page.evaluate(() => {
+      const t = JSON.parse(localStorage.getItem('hf_rest_timer') || '{}')
+      if (t.endsAt) { t.endsAt = Date.now() - 300; localStorage.setItem('hf_rest_timer', JSON.stringify(t)) }
+    })
+    await settle(page, 900)
+    const ready = page.getByRole('button', { name: /جاهز/ })
+    if (await ready.count()) { await ready.first().click().catch(() => {}); await settle(page, 500) }
+  }
+  // The last set asks «إنهاء الجلسة؟» by itself; either way, finish and save.
+  await settle(page, 1500)
+  const save = page.locator('.k-sheet').last().getByRole('button', { name: 'احفظ وأنهِ' })
+  if (!(await save.count())) {
+    await page.getByRole('button', { name: /^إنهاء$/ }).click()
+    await settle(page, 400)
+  }
+  await page.locator('.k-sheet').last().getByRole('button', { name: 'احفظ وأنهِ' }).click()
+  await page.getByTestId('session-summary').waitFor({ timeout: 8000 }).catch(() => {})
+}
+
+// ══ off: a build without the switch ═══════════════════════════
+if (MODE === 'off') {
+  const { ctx, page, errors, calls } = await phone()
+  await page.goto(APP, { waitUntil: 'domcontentloaded' }); await settle(page, 1200)
+  await openSettings(page)
+  const rows = await page.evaluate(() => [...document.querySelectorAll('.st .k-row-title')].map(e => e.textContent.trim()))
+  ok('off: Settings has no «الخصوصية» row', !rows.includes('الخصوصية'), rows.join(' | '))
+  ok('off: and no «ربط المساعد» anywhere on it', !(await page.evaluate(() => document.body.innerText)).includes('ربط المساعد'))
+  await saveWorkout(page)
+  await settle(page, 3000)
+  ok('off: a workout still saves', (await stored(page, 'hf_sessions')).length === 2)
+  ok('off: the app never calls the link\'s server', calls.length === 0, JSON.stringify(calls))
+  ok('off: nothing of the link is stored', await page.evaluate(() => Object.keys(localStorage).filter(k => /assistant/.test(k)).length) === 0)
+  ok('off: no page errors', errors.length === 0, errors.join('; '))
+  await ctx.close()
+}
+
+// ══ on: the whole link ════════════════════════════════════════
+if (MODE === 'on') {
+  const { ctx, page, errors, calls } = await phone()
+  await page.goto(APP, { waitUntil: 'domcontentloaded' }); await settle(page, 1200)
+
+  // ── where the button is ──
+  const home = await page.evaluate(() => document.body.innerText)
+  ok('place: nothing about the link on Home', !/ربط المساعد|الخصوصية/.test(home))
+  await openSettings(page)
+  ok('place: Settings shows «الخصوصية», not the link itself',
+    await page.getByText('الخصوصية', { exact: true }).count() === 1 && !(await page.evaluate(() => document.body.innerText)).includes('ربط المساعد'))
+  await page.getByText('الخصوصية', { exact: true }).click(); await settle(page)
+  ok('place: الخصوصية › «ربط المساعد · مو مربوط»', /ربط المساعد/.test(await page.locator('.st').innerText()) && /مو مربوط/.test(await page.locator('.st').innerText()))
+  await page.screenshot({ path: `${OUT}/1-privacy.png` })
+  ok('quiet: opening Settings and الخصوصية calls nothing', calls.length === 0, JSON.stringify(calls))
+  await page.getByText('ربط المساعد', { exact: true }).first().click(); await settle(page, 900)
+
+  // ── not linked: what would be read, and a confirm before anything ──
+  const before = await page.locator('.st').innerText()
+  ok('page: says what is read — date, names, weights, sets and reps',
+    ['تاريخ الحصة', 'أسماء التمارين', 'الأوزان ووحداتها', 'الجولات والعدّات'].every(t => before.includes(t)), before)
+  ok('page: says it is read-only', /قراءة بس/.test(before) && /ما يعدّل ولا يحذف/.test(before))
+  ok('page: «الحصص الجديدة بس» is the choice it opens with',
+    await page.locator('[role="radio"][aria-checked="true"]').innerText().then(t => /الحصص الجديدة بس/.test(t)))
+  ok('quiet: the page asked only whether the server is there', calls.every(c => c.method === 'GET' && c.path === '/api/assistant/health'), JSON.stringify(calls))
+  await page.screenshot({ path: `${OUT}/2-not-linked.png`, fullPage: true })
+
+  await page.getByTestId('al-start').click(); await settle(page, 500)
+  ok('confirm: a sheet asks «تبدأ الربط؟» first', await page.locator('.k-sheet').last().innerText().then(t => /تبدأ الربط؟/.test(t)))
+  ok('confirm: nothing has been sent yet', calls.every(c => c.path === '/api/assistant/health'), JSON.stringify(calls))
+  await page.screenshot({ path: `${OUT}/3-confirm.png` })
+  // «رجوع» leaves everything as it was.
+  await page.locator('.k-sheet').last().getByRole('button', { name: 'رجوع' }).click(); await settle(page, 500)
+  ok('confirm: «رجوع» starts nothing', (await stored(page, 'meran_assistant_link')) === null && calls.every(c => c.path === '/api/assistant/health'))
+  await page.getByTestId('al-start').click(); await settle(page, 500)
+  await page.locator('.k-sheet').last().getByRole('button', { name: 'ابدأ الربط' }).click()
+  await page.getByTestId('al-url').waitFor({ timeout: 6000 })
+  await settle(page, 2500)
+
+  const link = await stored(page, 'meran_assistant_link')
+  ok('link: started, from today on', !!link?.id && !!link?.since && link.mcpUrl === `${dev.origin}/mcp`, JSON.stringify({ ...link, key: '…' }))
+  ok('link: the old session stayed on the phone', (await dev.store.db.query('select count(*) as n from meran_link.sessions')).rows[0].n === 0n
+    || Number((await dev.store.db.query('select count(*) as n from meran_link.sessions')).rows[0].n) === 0)
+  ok('link: the address shown is the server\'s /mcp', (await page.getByTestId('al-url').innerText()).trim() === `${dev.origin}/mcp`)
+  ok('link: the key is in no URL and nowhere on the page',
+    !calls.some(c => c.path.includes(link.key) || c.path.includes(link.id)) && !(await page.evaluate(() => document.body.innerText)).includes(link.key))
+
+  // ── the stand-in assistant: discover, register, ask to sign in ──
+  const H = { 'Content-Type': 'application/json' }
+  const rpc = (token, message, headers = {}) => fetch(`${dev.origin}/mcp`, {
+    method: 'POST', headers: { ...H, ...(token ? { Authorization: `Bearer ${token}` } : null), ...headers }, body: JSON.stringify(message),
+  })
+  const tool = async (token, name, args = {}) => {
+    const r = await rpc(token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+    const j = await r.json().catch(() => null)
+    return { status: r.status, out: j?.result?.structuredContent, raw: j }
+  }
+
+  const first = await rpc(null, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+  const www = first.headers.get('www-authenticate') || ''
+  ok('assistant: without signing in it gets 401 and where to sign in', first.status === 401 && /resource_metadata="/.test(www), www)
+  const prm = await (await fetch(/resource_metadata="([^"]+)"/.exec(www)[1])).json()
+  const asm = await (await fetch(`${prm.authorization_servers[0]}/.well-known/oauth-authorization-server`)).json()
+  ok('assistant: discovery names the sign-in, token and registration endpoints, PKCE S256',
+    asm.authorization_endpoint && asm.token_endpoint && asm.registration_endpoint && asm.code_challenge_methods_supported.includes('S256'))
+  const reg = await (await fetch(asm.registration_endpoint, { method: 'POST', headers: H,
+    body: JSON.stringify({ client_name: 'الدوت (بديل للاختبار)', redirect_uris: [CALLBACK], token_endpoint_auth_method: 'none' }) })).json()
+  const verifier = randomBytes(32).toString('base64url')
+  const state = randomBytes(8).toString('hex')
+  const authUrl = new URL(asm.authorization_endpoint)
+  for (const [k, v] of Object.entries({
+    response_type: 'code', client_id: reg.client_id, redirect_uri: CALLBACK, state, scope: 'workouts.read', resource: `${dev.origin}/mcp`,
+    code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
+  })) authUrl.searchParams.set(k, v)
+
+  // Its browser — a different one from the phone, as ChatGPT's is.
+  const desk = await browser.newContext({ viewport: { width: 1100, height: 800 }, locale: 'ar' })
+  let landed = null
+  await desk.route(u => u.href.startsWith(CALLBACK), (route) => { landed = new URL(route.request().url()); route.fulfill({ status: 200, contentType: 'text/html', body: '<p>ok</p>' }) })
+  const consent = await desk.newPage()
+  const consentErrors = []
+  consent.on('pageerror', e => consentErrors.push(String(e)))
+  await consent.goto(authUrl.toString(), { waitUntil: 'domcontentloaded' })
+  const asked = await consent.locator('main').innerText()
+  ok('consent: Meran\'s own page, in Arabic, names the assistant and says read-only',
+    /الدوت \(بديل للاختبار\)/.test(asked) && /قراءة فقط/.test(asked) && await consent.evaluate(() => document.documentElement.dir === 'rtl' && document.documentElement.lang === 'ar'), asked)
+  ok('consent: no token or key in its address', !/access_token|device_key|pair/.test(consent.url()))
+  await consent.screenshot({ path: `${OUT}/5-consent.png` })
+
+  // A wrong code is refused.
+  await consent.locator('#code').fill('123456789')
+  await consent.getByRole('button', { name: 'اسمح بالقراءة' }).click()
+  await consent.waitForFunction(() => document.getElementById('err').textContent.length > 0, null, { timeout: 5000 }).catch(() => {})
+  ok('consent: a wrong code is refused, and nobody is sent back', /الرمز غلط/.test(await consent.locator('#err').innerText()) && landed === null)
+
+  // The code from the app, typed on Meran's page.
+  await page.getByText('اعرض رمز الربط').click()
+  await page.getByTestId('al-code').waitFor({ timeout: 5000 })
+  const code = (await page.getByTestId('al-code').innerText()).replace(/\D/g, '')
+  ok('code: the app shows a nine-digit one-time code', /^\d{9}$/.test(code), code.replace(/\d/g, '•'))
+  await page.screenshot({ path: `${OUT}/4-linked-code.png`, fullPage: true })
+  await consent.locator('#code').fill(code)
+  await consent.getByRole('button', { name: 'اسمح بالقراءة' }).click()
+  await consent.waitForURL(u => u.href.startsWith(CALLBACK), { timeout: 8000 }).catch(() => {})
+  ok('consent: «اسمح بالقراءة» sends the assistant back with a code, its state and the issuer',
+    landed?.searchParams.get('code')?.length > 20 && landed.searchParams.get('state') === state && landed.searchParams.get('iss') === dev.origin, String(landed))
+  ok('consent: no page errors', consentErrors.length === 0, consentErrors.join('; '))
+
+  const tok = await (await fetch(asm.token_endpoint, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'authorization_code', code: landed.searchParams.get('code'), client_id: reg.client_id, redirect_uri: CALLBACK, code_verifier: verifier }) })).json()
+  ok('assistant: signed in', !!tok.access_token && tok.token_type === 'Bearer' && tok.scope === 'workouts.read', JSON.stringify(Object.keys(tok)))
+
+  const list = await (await rpc(tok.access_token, { jsonrpc: '2.0', id: 2, method: 'tools/list' })).json()
+  ok('assistant: two tools, both read-only',
+    list.result.tools.map(t => t.name).join() === 'get_latest_workout,list_workouts_since' && list.result.tools.every(t => t.annotations.readOnlyHint === true))
+  const empty = await tool(tok.access_token, 'get_latest_workout')
+  ok('assistant: nothing to read yet — the old session was not shared', empty.status === 200 && empty.out.count === 0, JSON.stringify(empty.out))
+
+  // The app now shows who is linked.
+  await page.waitForFunction(() => /مربوط/.test(document.querySelector('.st')?.innerText || '') && /الدوت/.test(document.querySelector('.st')?.innerText || ''), null, { timeout: 12000 }).catch(() => {})
+  ok('app: shows the assistant as linked', /الدوت \(بديل للاختبار\)/.test(await page.locator('.st').innerText()))
+
+  // ── a workout saved in Meran reaches it with no step by hand ──
+  const syncsBefore = calls.filter(c => c.path === '/api/assistant/link/sync').length
+  await saveWorkout(page)
+  let got = null
+  for (let i = 0; i < 24 && !got; i++) {
+    await settle(page, 500)
+    const r = await tool(tok.access_token, 'get_latest_workout')
+    if (r.out?.count === 1) got = r.out.workouts[0]
+  }
+  ok('fetch: the workout saved in the app is read by the assistant, nothing sent by hand', !!got, JSON.stringify(got))
+  const sessions = await stored(page, 'hf_sessions')
+  ok('save: the session saved as it always does', sessions.length === 2 && sessions[0].exercises.length === 2 && sessions[0].exercises[0].sets.every(s => s.done), JSON.stringify(sessions[0]).slice(0, 200))
+  if (got) {
+    ok('fetch: its date is today', got.date === link.since, `${got.date} vs ${link.since}`)
+    ok('fetch: exercise names, with the Arabic one', got.exercises.map(e => e.name).join() === 'Hammer Strength Machine Bench Press,Machine Shoulder Press' && /[\u0600-\u06FF]/.test(got.exercises[0].name_ar || ''), JSON.stringify(got.exercises.map(e => [e.name, e.name_ar])))
+    ok('fetch: sets, weights with their unit, reps',
+      JSON.stringify(got.exercises[0].sets) === JSON.stringify([{ weight: 75, unit: 'kg', reps: 12 }, { weight: 75, unit: 'kg', reps: 12 }])
+      && JSON.stringify(got.exercises[1].sets) === JSON.stringify([{ weight: 40, unit: 'kg', reps: 12 }]), JSON.stringify(got.exercises.map(e => e.sets)))
+    const extra = []
+    for (const k of Object.keys(got)) if (!SHARED_KEYS.workout.includes(k)) extra.push(k)
+    for (const e of got.exercises) {
+      for (const k of Object.keys(e)) if (!SHARED_KEYS.exercise.includes(k)) extra.push(k)
+      for (const s of e.sets) for (const k of Object.keys(s)) if (!SHARED_KEYS.set.includes(k)) extra.push(k)
+    }
+    ok('fetch: and nothing else', extra.length === 0, extra.join())
+  }
+  const sent = calls.filter(c => c.path === '/api/assistant/link/sync').slice(syncsBefore)
+  ok('sync: the app sent it by itself, once the session was saved', sent.length >= 1, String(sent.length))
+  const wire = sent.map(c => c.body).join('')
+  ok('sync: his name, his weight, the note and the session title never left the phone',
+    !/حمزة|ملاحظة خاصة|حصة وهمية|"notes"|"duration"|"muscle"|"82"/.test(wire), wire.slice(0, 300))
+  const since = await tool(tok.access_token, 'list_workouts_since', { since: '2000-01-01' })
+  ok('fetch: «since» a date returns the same one session — the old one is not there', since.out.count === 1 && since.out.workouts[0].date === link.since, JSON.stringify(since.out.workouts.map(w => w.date)))
+  const today = await tool(tok.access_token, 'list_workouts_since', { since: link.since })
+  ok('fetch: «since» today returns it too', today.out.count === 1)
+  ok('read-only: asking it to delete or change is not a thing it can do',
+    (await tool(tok.access_token, 'delete_workout', { date: link.since })).raw?.error?.code === -32602
+    && (await (await fetch(`${dev.origin}/api/assistant/link/revoke`, { method: 'POST', headers: H, body: JSON.stringify({ link_id: link.id, device_key: tok.access_token }) })).status) === 403)
+
+  // ── «إلغاء الربط» stops it ──
+  await page.reload({ waitUntil: 'domcontentloaded' }); await settle(page, 1500)
+  for (const name of ['تم', 'كمّل', 'تمام']) {
+    const b = page.getByRole('button', { name, exact: true })
+    if (await b.count()) { await b.first().click().catch(() => {}); await settle(page, 600) }
+  }
+  await openSettings(page)
+  await page.getByText('الخصوصية', { exact: true }).click(); await settle(page)
+  ok('app: الخصوصية now says «مربوط»', /مربوط/.test(await page.locator('.st').innerText()) && !/مو مربوط/.test(await page.locator('.st').innerText()))
+  await page.getByText('ربط المساعد', { exact: true }).first().click(); await settle(page, 1500)
+  const linkedText = await page.locator('.st').innerText()
+  ok('app: shows one session on the server and that the assistant read it', /حصص على السيرفر\s*1/.test(linkedText) && !/ما قرأ للحين/.test(linkedText), linkedText)
+  await page.screenshot({ path: `${OUT}/6-linked-status.png`, fullPage: true })
+  await page.getByText('إلغاء الربط', { exact: true }).click(); await settle(page, 500)
+  ok('unlink: a sheet asks «تلغي الربط؟» first', /تلغي الربط؟/.test(await page.locator('.k-sheet').last().innerText()))
+  ok('unlink: still readable until he confirms', (await tool(tok.access_token, 'get_latest_workout')).status === 200)
+  await page.locator('.k-sheet').last().getByRole('button', { name: 'ألغِ الربط' }).click()
+  await page.getByTestId('al-start').waitFor({ timeout: 6000 }).catch(() => {})
+  await settle(page, 800)
+  const afterRead = await tool(tok.access_token, 'get_latest_workout')
+  ok('unlink: the assistant is turned away at once (401)', afterRead.status === 401, String(afterRead.status))
+  const renew = await (await fetch(asm.token_endpoint, { method: 'POST', headers: H, body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: tok.refresh_token, client_id: reg.client_id }) })).json()
+  ok('unlink: and cannot renew its access', renew.error === 'invalid_grant', JSON.stringify(renew))
+  const left = Number((await dev.store.db.query('select (select count(*) from meran_link.sessions) + (select count(*) from meran_link.tokens) + (select count(*) from meran_link.links) as n')).rows[0].n)
+  ok('unlink: the server\'s copy is gone', left === 0, String(left))
+  ok('unlink: the phone holds no link and nothing waiting', (await stored(page, 'meran_assistant_link')) === null && (await stored(page, 'meran_assistant_revokes')) === null)
+  ok('unlink: his log on the phone is untouched', (await stored(page, 'hf_sessions')).length === 2)
+  // After it: a new workout goes nowhere.
+  const callsAfter = calls.length
+  await saveWorkout(page)
+  await settle(page, 3500)
+  ok('unlink: a workout saved afterwards is sent nowhere', !calls.slice(callsAfter).some(c => /link\/(sync|start|pair)/.test(c.path)), JSON.stringify(calls.slice(callsAfter)))
+  ok('app: no page errors', errors.length === 0, errors.join('; '))
+  await desk.close()
+  await ctx.close()
+}
+
+await browser.close()
+await dev.close()
+
+const failed = results.filter(r => !r[1])
+for (const [name, pass, extra] of results) console.log(`${pass ? '✓' : '✗'} ${name}${!pass && extra ? ` — ${extra}` : ''}`)
+console.log(`\n${results.length - failed.length}/${results.length} passed (mode: ${MODE})`)
+process.exit(failed.length ? 1 : 0)

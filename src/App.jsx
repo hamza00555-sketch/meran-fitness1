@@ -62,6 +62,7 @@ import HistoryPage     from './pages/HistoryPage.jsx'
 import AchievementsPage from './pages/AchievementsPage.jsx'
 import ProfilePage     from './pages/ProfilePage.jsx'
 import SettingsPage    from './pages/SettingsPage.jsx'
+import { ASSISTANT_LINK_ENABLED } from './assistantLink/config.js'
 import PhotosPage      from './pages/PhotosPage.jsx'
 import ExercisesPage   from './pages/ExercisesPage.jsx'
 
@@ -366,6 +367,25 @@ export default function App() {
 
   // ── Persist to localStorage ───────────────────────────────────
   useEffect(() => { ls.set('hf_sessions', sessions) },             [sessions])
+  // «ربط المساعد» (only in a build that switches it on, and only once he
+  // has linked an assistant himself): the saved sessions are watched, and
+  // a copy in the shared shape follows them to the server. Saving a
+  // workout is untouched — this reads `sessions`, nothing more.
+  const linkRuntime = useRef(null)
+  const linkSeen = useRef(null)
+  linkSeen.current = { sessions, exerciseMapping }
+  useEffect(() => {
+    if (!ASSISTANT_LINK_ENABLED) return undefined
+    let stop = null, gone = false
+    import('./assistantLink/link.js').then(m => {
+      if (gone) return
+      linkRuntime.current = m
+      m.noteSessions(linkSeen.current.sessions, linkSeen.current.exerciseMapping)
+      stop = m.startLinkRuntime()
+    }).catch(() => {})
+    return () => { gone = true; stop?.() }
+  }, [])
+  useEffect(() => { linkRuntime.current?.noteSessions(sessions, exerciseMapping) }, [sessions, exerciseMapping])
   useEffect(() => { ls.set('hf_xp',       xp)       },             [xp])
   useEffect(() => { ls.set('hf_active',   active)   },             [active])
   useEffect(() => { ls.set('hf_profile',  profile)  },             [profile])

@@ -8,6 +8,7 @@ import { ListGroup, IconButton, Button, ConfirmSheet } from '../../components/ki
 import { Plus, Trash, User, Users } from '../../components/kit/icons.js'
 import { CheckRow, TextField, Ar } from './parts.jsx'
 import { uid, getUsers, saveUsers, switchUser, getCurrentUserId, deleteUserData, ls } from '../../utils.js'
+import { ASSISTANT_LINK_ENABLED } from '../../assistantLink/config.js'
 
 export default function AccountSection({ profile, update }) {
   const [nameInput, setNameInput] = useState(profile?.name || '')
@@ -67,8 +68,12 @@ export default function AccountSection({ profile, update }) {
     window.location.reload()
   }
 
-  const handleDeleteUser = (id) => {
+  const handleDeleteUser = async (id) => {
     if (id === currentUserId) return
+    // Their link to an assistant, if they made one, ends with them.
+    if (ASSISTANT_LINK_ENABLED) {
+      try { const m = await import('../../assistantLink/link.js'); if (m.queueRevokeBeforeWipe(id)) m.flushRevokes() } catch { /* nothing linked */ }
+    }
     deleteUserData(id)
     const next = users.filter(u => u.id !== id)
     saveUsers(next)

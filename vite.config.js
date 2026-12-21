@@ -77,6 +77,10 @@ export const PACK_RUNTIME_CACHING = [
 ]
 
 export default defineConfig({
+  // «ربط المساعد» is in the build only when asked for (see
+  // src/assistantLink/config.js). A literal, so an ordinary build drops
+  // the link's code altogether.
+  define: { 'globalThis.__ASSISTANT_LINK__': JSON.stringify(process.env.VITE_ASSISTANT_LINK === '1') },
   plugins: [
     react(),
     VitePWA({
@@ -117,7 +121,9 @@ export default defineConfig({
         clientsClaim: true,
         cacheId: 'meran-v1',
         ...PRECACHE,
-        navigateFallbackDenylist: [/^\/classic\//, /^\/pack\//],
+        // …nor the link's server pages (api/assistant.js): an assistant's
+        // sign-in page is the server's to answer, never the app shell.
+        navigateFallbackDenylist: [/^\/classic\//, /^\/pack\//, /^\/api\//, /^\/mcp(\/|$)/, /^\/\.well-known\//],
         // Off on purpose. Workbox's cleanup deletes every '-precache-'
         // cache whose name CONTAINS this worker's scope, and the root
         // scope (https://host/) is inside the old design's cache name

@@ -41,6 +41,26 @@
       "continue": true
     },
     {
+      "src": "/mcp/?",
+      "dest": "/api/assistant?r=mcp"
+    },
+    {
+      "src": "/\\.well-known/oauth-protected-resource/mcp/?",
+      "dest": "/api/assistant?r=prm/mcp"
+    },
+    {
+      "src": "/\\.well-known/oauth-protected-resource/?",
+      "dest": "/api/assistant?r=prm"
+    },
+    {
+      "src": "/\\.well-known/oauth-authorization-server/?",
+      "dest": "/api/assistant?r=asm"
+    },
+    {
+      "src": "/api/assistant/(.+)",
+      "dest": "/api/assistant?r=$1"
+    },
+    {
       "handle": "filesystem"
     },
     {

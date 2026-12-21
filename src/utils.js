@@ -7,10 +7,17 @@ import { validatePlan } from './plan/validate.js'
 // on the same device has fully isolated data (sessions, weights,
 // XP, plans...). The first user ('default') keeps the legacy
 // un-prefixed keys, so existing data is untouched.
-const GLOBAL_KEYS = new Set([
+export const GLOBAL_KEYS = new Set([
   'hf_users', 'hf_current_user',           // user registry itself
   'hf_notif_enabled', 'hf_notif_scheduled', // device-level settings
   'hf_pack', 'hf_pack_prompted',           // art pack: one download per device
+  // «ربط المساعد»: links he ended that the server has not confirmed yet
+  // (src/assistantLink/link.js). For the device, so ending one survives
+  // a user switch and a data wipe.
+  'meran_assistant_revokes',
+  // …and this device's claim on the link's server (the first phone to
+  // link owns it). Never wiped with a user's data: it is the device's.
+  'meran_assistant_owner',
 ])
 
 export const getCurrentUserId = () => {
@@ -93,6 +100,10 @@ export const PER_USER_KEYS = [
   // What sits at the top of Home instead of the streak, if anything
   // (src/homeTop.js). New in the redesign.
   'meran_home_top',
+  // «ربط المساعد»: this person's link to an assistant, if they made one
+  // (src/assistantLink/link.js). New in the redesign. A wipe ends the
+  // link first (queueRevokeBeforeWipe) so no copy is orphaned on the server.
+  'meran_assistant_link',
 ]
 
 export const deleteUserData = (id) => {

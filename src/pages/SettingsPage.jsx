@@ -1,6 +1,6 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useLayoutEffect, useRef, useState } from 'react'
 import { ListGroup, ListRow, Num } from '../components/kit/index.jsx'
-import { CalendarBlank, Repeat, Drop, Clock, Bell, Image, Export, Flame, Trophy, ChartBar, Medal } from '../components/kit/icons.js'
+import { CalendarBlank, Repeat, Drop, Clock, Bell, Image, Export, Flame, Trophy, ChartBar, Medal, ShieldCheck } from '../components/kit/icons.js'
 import { Wrench } from '@phosphor-icons/react'
 import AssetPackSection, { PACK_LABELS } from '../components/AssetPackSection.jsx'
 import RestLedgerPanel from '../components/RestLedgerPanel.jsx'
@@ -21,6 +21,11 @@ import RepsSection from './settings/RepsSection.jsx'
 import PreferencesSection from './settings/PreferencesSection.jsx'
 import NotificationsSection, { readNotifEnabled } from './settings/NotificationsSection.jsx'
 import DataSection from './settings/DataSection.jsx'
+import { ASSISTANT_LINK_ENABLED } from '../assistantLink/config.js'
+
+// «الخصوصية › ربط المساعد» — only in a build that switches the link on
+// (src/assistantLink/config.js), and loaded only when he opens it.
+const PrivacyPages = ASSISTANT_LINK_ENABLED ? lazy(() => import('./settings/AssistantLinkSection.jsx')) : null
 
 // ── Settings ──────────────────────────────────────────────────
 //
@@ -42,7 +47,10 @@ const TITLES = {
   data:    'البيانات والنسخ الاحتياطي',
   advanced: 'متقدم',
   home:    'أعلى الرئيسية',
+  ...(ASSISTANT_LINK_ENABLED ? { privacy: 'الخصوصية', assistant: 'ربط المساعد' } : null),
 }
+// A page one level down: its back bar returns to its parent, not the root.
+const PARENT = { assistant: 'privacy' }
 const HOME_TOP_ICON = { streak: Flame, weights: Trophy, month: ChartBar, level: Medal }
 // The back bar has room for a short name only.
 const BAR_TITLES = { ...TITLES, account: 'الحساب', plan: 'الخطة', prefs: 'الوقت والجيم', data: 'البيانات' }
@@ -68,8 +76,8 @@ export default function SettingsPage({
     savedTimer.current = setTimeout(() => setSaved(false), 1500)
   }
 
-  const open = (id) => { rootScroll.current = window.scrollY; setCame('push'); setSection(id) }
-  const back = () => { setCame('pop'); setSection(null) }
+  const open = (id) => { if (!section) rootScroll.current = window.scrollY; setCame('push'); setSection(id) }
+  const back = () => { setCame('pop'); setSection(PARENT[section] || null) }
 
   // A sub-page opens at its top; back lands where the root was left.
   useLayoutEffect(() => {
@@ -107,10 +115,15 @@ export default function SettingsPage({
           ))}
         </CheckList>
       ),
+      ...(PrivacyPages ? {
+        privacy: <Suspense fallback={null}><PrivacyPages page="privacy" onOpenLink={() => open('assistant')} /></Suspense>,
+        assistant: <Suspense fallback={null}><PrivacyPages page="assistant" sessions={sessions} /></Suspense>,
+      } : null),
     }[section]
     return (
       <div className="st" data-sub={section}>
-        <SubPage title={BAR_TITLES[section]} onBack={back} actions={<Saved show={saved} />}>
+        <SubPage key={section} title={BAR_TITLES[section]} onBack={back}
+          backLabel={PARENT[section] ? BAR_TITLES[PARENT[section]] : undefined} actions={<Saved show={saved} />}>
           {body}
         </SubPage>
       </div>
@@ -161,6 +174,7 @@ export default function SettingsPage({
 
       <ListGroup header="البيانات">
         <ListRow leading={Export} title={TITLES.data} chevron onClick={() => open('data')} />
+        {PrivacyPages && <ListRow leading={ShieldCheck} title={TITLES.privacy} chevron onClick={() => open('privacy')} />}
         <ListRow leading={Wrench} title={TITLES.advanced} subtitle="سجل الراحة" chevron onClick={() => open('advanced')} />
       </ListGroup>
 

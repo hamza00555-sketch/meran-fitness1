@@ -16,6 +16,7 @@ import { Notice, Ar } from './parts.jsx'
 import { exportAllData, importAllData, backupData, ls, PER_USER_KEYS } from '../../utils.js'
 import { canShareFiles, supportsDownload } from '../../reportPoster.js'
 import { todayKey } from '../../day.js'
+import { ASSISTANT_LINK_ENABLED } from '../../assistantLink/config.js'
 
 const backupJson = (all) => JSON.stringify(backupData(all))
 
@@ -102,7 +103,12 @@ export default function DataSection({
     window.location.reload()
   }
 
-  const handleReset = () => {
+  const handleReset = async () => {
+    // A link to an assistant ends with the data: queued here, sent to the
+    // server at the next start (src/assistantLink/link.js).
+    if (ASSISTANT_LINK_ENABLED) {
+      try { (await import('../../assistantLink/link.js')).queueRevokeBeforeWipe() } catch { /* nothing linked */ }
+    }
     // ls.remove is user-namespaced — clears only the active user's data
     PER_USER_KEYS.forEach(k => ls.remove(k))
     window.location.reload()
