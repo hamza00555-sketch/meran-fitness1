@@ -207,6 +207,35 @@ test('a deployment with no store says so on every route and does nothing', async
   }
 })
 
+test('where the link is live: the production deployment only — previews and local builds stay off, and variables still win', async () => {
+  const { DEPLOYMENT, serverConfig, appHasLink } = await import('../server/assistant-link/deployment.js')
+  const vars = { MERAN_LINK_ORIGIN: 'https://x.test', MERAN_LINK_SUPABASE_URL: 'https://db.test', MERAN_LINK_SUPABASE_KEY: 'k' }
+
+  // Hamza switched it on (21 Dec 2026). Flipping `enabled` takes it away everywhere.
+  assert.equal(DEPLOYMENT.enabled, true)
+  assert.deepEqual(serverConfig({ VERCEL_ENV: 'production' }),
+    { origin: DEPLOYMENT.origin, storeUrl: DEPLOYMENT.storeUrl, storeKey: DEPLOYMENT.storeKey })
+  assert.equal(appHasLink({ VERCEL_ENV: 'production' }), true)
+
+  // A preview or a laptop is not the live app: no server, no link in the build.
+  for (const env of [{}, { VERCEL_ENV: 'preview' }, { VERCEL_ENV: 'development' }]) {
+    assert.equal(serverConfig(env), null)
+    assert.equal(appHasLink(env), false)
+  }
+
+  // Told explicitly, either way.
+  assert.deepEqual(serverConfig({ ...vars, VERCEL_ENV: 'preview' }), { origin: 'https://x.test', storeUrl: 'https://db.test', storeKey: 'k' })
+  assert.equal(serverConfig({ MERAN_LINK_ORIGIN: 'https://x.test' }), null, 'half a configuration is none')
+  assert.equal(appHasLink({ VITE_ASSISTANT_LINK: '1' }), true)
+  assert.equal(appHasLink({ VITE_ASSISTANT_LINK: '0', VERCEL_ENV: 'production' }), false)
+
+  // What is committed is an address and a publishable key — never a secret key.
+  assert.match(DEPLOYMENT.origin, /^https:\/\/[a-z0-9.-]+$/)
+  assert.match(DEPLOYMENT.storeUrl, /^https:\/\/[a-z0-9]+\.supabase\.co$/)
+  assert.match(DEPLOYMENT.storeKey, /^sb_publishable_/)
+  assert.doesNotMatch(JSON.stringify(DEPLOYMENT), /sb_secret_|service_role|eyJ/)
+})
+
 test('the whole link: phone starts it, the assistant signs in with the code typed on Meran\'s page, and reads — read-only', async () => {
   const t = await rig()
   const ph = t.phone()

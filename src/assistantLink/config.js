@@ -1,9 +1,10 @@
 // ── «ربط المساعد»: is it switched on in this build? ───────────
-// Off unless the build is told otherwise (VITE_ASSISTANT_LINK=1, read in
-// vite.config.js): the link needs a private store on the server, and
-// until Hamza approves one the app carries no trace of it — no
-// «الخصوصية» row, no sync, no request, not even its code (the bundler
-// sees a plain `false` here and drops everything behind it).
+// On in the production build since Hamza approved it (21 Dec 2026), and
+// in a build asked for it with VITE_ASSISTANT_LINK=1; off everywhere
+// else (server/assistant-link/deployment.js decides, vite.config.js
+// writes the answer here). A build without it carries no trace of the
+// link — no «الخصوصية» row, no sync, no request, not even its code: the
+// bundler sees a plain `false` and drops everything behind it.
 // Outside a build (the unit tests) the global is not there: off.
 export const ASSISTANT_LINK_ENABLED = globalThis.__ASSISTANT_LINK__ === true
 

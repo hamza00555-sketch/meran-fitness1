@@ -1,6 +1,9 @@
 {
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
+  "crons": [
+    { "path": "/api/assistant/keepalive", "schedule": "17 3 * * *" }
+  ],
   "routes": [
     {
       "src": "/sw.js",

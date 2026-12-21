@@ -18,9 +18,17 @@ import { setCounts, setVolume } from './sets.js'
 //
 // tone: '' (ink) · 'streak' · 'rest' · 'raise' — the colour that already
 // means that thing in the app, nothing else.
-export const APP_VERSION = '3.16'
+export const APP_VERSION = '3.17'
 
 export const WHATS_NEW = [
+  {
+    version: '3.17', date: '2026-12-21',
+    items: [
+      { icon: 'ShieldCheck', title: 'ربط المساعد', line: 'من الإعدادات › الخصوصية: خلّ مساعدك في ChatGPT يقرأ حصصك بنفسه.' },
+      { icon: 'Barbell', title: 'يقرأ بس', line: 'يشوف التاريخ والتمارين والأوزان والعدّات، وما يقدر يعدّل ولا يحذف.' },
+      { icon: 'ArrowsClockwise', title: 'تلغيه متى ما بغيت', line: 'من نفس الصفحة «إلغاء الربط»، ونسخة السيرفر تنحذف فوراً.' },
+    ],
+  },
   {
     version: '3.16', date: '2026-11-08',
     items: [

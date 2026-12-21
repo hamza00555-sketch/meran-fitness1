@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
+import { appHasLink } from './server/assistant-link/deployment.js'
 
 // What the service worker precaches, handed straight to Workbox.
 // Exported, with the pack's runtime rules below, for
@@ -77,10 +78,11 @@ export const PACK_RUNTIME_CACHING = [
 ]
 
 export default defineConfig({
-  // «ربط المساعد» is in the build only when asked for (see
-  // src/assistantLink/config.js). A literal, so an ordinary build drops
-  // the link's code altogether.
-  define: { 'globalThis.__ASSISTANT_LINK__': JSON.stringify(process.env.VITE_ASSISTANT_LINK === '1') },
+  // «ربط المساعد» is in the build only where it is switched on: the
+  // production deployment, or a build asked for it with
+  // VITE_ASSISTANT_LINK=1 (server/assistant-link/deployment.js). A
+  // literal, so any other build drops the link's code altogether.
+  define: { 'globalThis.__ASSISTANT_LINK__': JSON.stringify(appHasLink()) },
   plugins: [
     react(),
     VitePWA({
