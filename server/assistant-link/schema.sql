@@ -587,6 +587,11 @@ begin
     if exists (select 1 from pg_roles where rolname = 'service_role') then
       execute format('grant execute on function public.%I(jsonb) to service_role', f);
     end if;
+    -- Supabase hands every new function to signed-in users too. Nobody
+    -- signs in here, so that role gets nothing.
+    if exists (select 1 from pg_roles where rolname = 'authenticated') then
+      execute format('revoke all on function public.%I(jsonb) from authenticated', f);
+    end if;
   end loop;
   if exists (select 1 from pg_roles where rolname = 'anon') then
     revoke all on schema meran_link from anon;
