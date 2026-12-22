@@ -32,15 +32,14 @@ globalThis.localStorage = {
   get length() { return this._d.size },
 }
 
-const { cleanWorkout, SHARED_KEYS } = await import('../server/assistant-link/shape.js')
+const { cleanWorkout, SHARED_KEYS, NOT_RECORDED } = await import('../server/assistant-link/shape.js')
 const { createLinkServer, unconfigured, redirectAllowed, CHATGPT_REDIRECTS, routeOf } = await import('../server/assistant-link/core.js')
 const { TOOLS, MODERN, SCOPE } = await import('../server/assistant-link/mcp.js')
 const { localStore } = await import('../scripts/assistant-link-pglite.mjs')
 const { projectSession, planSync } = await import('../src/assistantLink/project.js')
 const { PER_USER_KEYS, GLOBAL_KEYS, switchUser } = await import('../src/utils.js')
 
-const ORIGIN = 'https://meran.example'
-const CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect'
+const { ORIGIN, CALLBACK, rig, item, b64u, pkce } = await import('./assistant-link-rig.mjs')
 
 // A session as the app saves it — with everything the app keeps that an
 // assistant must never see.
@@ -69,9 +68,14 @@ const keysOf = (w) => {
 const onlyShared = (w) => {
   const seen = keysOf(w)
   for (const part of ['workout', 'exercise', 'set']) {
-    for (const k of seen[part]) assert.ok(SHARED_KEYS[part].includes(k), `${part} carries «${k}», which is not on his list`)
+    for (const k of seen[part]) {
+      // An answer also names what he asked for «إذا كانت مسجلة» — always null, the app records none of it.
+      if (part === 'workout' && NOT_RECORDED.includes(k)) { assert.equal(w[k], null, `«${k}» is not recorded, so it is null`); continue }
+      assert.ok(SHARED_KEYS[part].includes(k), `${part} carries «${k}», which is not on his list`)
+    }
   }
 }
+const NULLS = Object.fromEntries(NOT_RECORDED.map(k => [k, null]))
 
 // ── the shape: his list, and nothing else ─────────────────────
 
@@ -144,59 +148,6 @@ test('the link\'s keys are his own: one per user, wiped with his data; the pendi
 })
 
 // ── the server ────────────────────────────────────────────────
-
-const b64u = (buf) => Buffer.from(buf).toString('base64url')
-const pkce = () => {
-  const verifier = b64u(randomBytes(32))
-  return { verifier, challenge: b64u(createHash('sha256').update(verifier).digest()) }
-}
-
-async function rig({ extraRedirects = [] } = {}) {
-  const store = await localStore()
-  const server = createLinkServer({ origin: ORIGIN, rpc: store.rpc, extraRedirects })
-  const call = (method, route, { body, query, headers = {} } = {}) =>
-    server.handle({ method, route, query, headers, body }).then(r => ({
-      status: r.status, headers: r.headers, text: r.body,
-      json: (() => { try { return JSON.parse(r.body) } catch { return null } })(),
-    }))
-  // Every phone of a rig is the same device (its owner key) unless told otherwise.
-  const device = b64u(randomBytes(32))
-  const phone = (id = 'ml_' + b64u(randomBytes(18)), key = b64u(randomBytes(32)), owner = device) => ({
-    id, key,
-    post: (route, extra = {}) => call('POST', `link/${route}`, { body: { link_id: id, device_key: key, ...(route === 'start' ? { owner_key: owner } : null), ...extra } }),
-  })
-  // The assistant's side of OAuth, as ChatGPT would run it.
-  async function connect(pairCode, { name = 'ChatGPT' } = {}) {
-    const reg = await call('POST', 'register', { body: { client_name: name, redirect_uris: [CALLBACK], token_endpoint_auth_method: 'none' } })
-    assert.equal(reg.status, 201)
-    const { verifier, challenge } = pkce()
-    const params = {
-      response_type: 'code', client_id: reg.json.client_id, redirect_uri: CALLBACK, state: 'st-1',
-      code_challenge: challenge, code_challenge_method: 'S256', scope: SCOPE, resource: `${ORIGIN}/mcp`,
-    }
-    const page = await call('GET', 'authorize', { query: params })
-    assert.equal(page.status, 200)
-    const ans = await call('POST', 'authorize', { body: { ...params, decision: 'allow', pair_code: pairCode } })
-    if (!ans.json?.redirect) return { failed: ans, params, verifier, client_id: reg.json.client_id }
-    const back = new URL(ans.json.redirect)
-    const tok = await call('POST', 'token', { body: {
-      grant_type: 'authorization_code', code: back.searchParams.get('code'), client_id: reg.json.client_id,
-      redirect_uri: CALLBACK, code_verifier: verifier,
-    } })
-    return { back, tok, params, verifier, client_id: reg.json.client_id, access: tok.json?.access_token, refresh: tok.json?.refresh_token }
-  }
-  const mcp = (access, message, headers = {}) =>
-    call('POST', 'mcp', { body: message, headers: { ...(access ? { authorization: `Bearer ${access}` } : null), ...headers } })
-  const tool = async (access, name, args = {}) => {
-    const r = await mcp(access, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args } })
-    return { status: r.status, out: r.json?.result?.structuredContent, raw: r.json }
-  }
-  return { store, server, call, phone, connect, mcp, tool }
-}
-
-const item = (id, day, sets = [{ weight: 60, reps: 8 }], name = 'Bench Press') => ({
-  id: String(id), seq: id, day, data: { date: day, exercises: [{ name, sets }] },
-})
 
 test('a deployment with no store says so on every route and does nothing', async () => {
   const off = unconfigured()
@@ -277,16 +228,21 @@ test('the whole link: phone starts it, the assistant signs in with the code type
   assert.equal(c.tok.json.token_type, 'Bearer')
   assert.equal(c.tok.json.scope, SCOPE)
 
-  // The tools: two, both read-only.
+  // The tools: the two he linked with, then the plan's two — all read-only.
   const list = await t.mcp(c.access, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
-  assert.deepEqual(list.json.result.tools.map(x => x.name), ['get_latest_workout', 'list_workouts_since'])
-  for (const x of list.json.result.tools) assert.equal(x.annotations.readOnlyHint, true)
+  assert.deepEqual(list.json.result.tools.map(x => x.name), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule'])
+  for (const x of list.json.result.tools) {
+    assert.equal(x.annotations.readOnlyHint, true)
+    assert.equal(x.annotations.destructiveHint, false)
+    assert.deepEqual(x.securitySchemes, [{ type: 'oauth2', scopes: [SCOPE] }], 'every tool is under the one scope he granted')
+  }
 
   const latest = await t.tool(c.access, 'get_latest_workout')
   assert.equal(latest.out.count, 1)
   assert.deepEqual(latest.out.workouts[0], {
     date: '2026-12-21',
     exercises: [{ name: 'Leg Press', sets: [{ weight: 95, unit: 'kg', reps: 12 }, { weight: 100, unit: 'kg', reps: 10 }] }],
+    ...NULLS,
   })
 
   const since = await t.tool(c.access, 'list_workouts_since', { since: '2026-12-01' })
@@ -330,7 +286,8 @@ test('the assistant\'s token reads and does nothing else', async () => {
   const c = await t.connect((await ph.post('pair')).json.code)
 
   // No tool writes.
-  assert.equal(TOOLS.length, 2)
+  assert.equal(TOOLS.length, 4)
+  for (const x of TOOLS) assert.match(x.name, /^(get|list)_/, `${x.name} reads`)
   for (const name of ['delete_workout', 'update_workout', 'add_workout', 'log_set']) {
     const r = await t.tool(c.access, name, { id: '1' })
     assert.equal(r.raw.error.code, -32602, `${name} is not a tool`)

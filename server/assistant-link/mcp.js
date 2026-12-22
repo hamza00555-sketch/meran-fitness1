@@ -1,9 +1,19 @@
-// ── The two things an assistant can ask Meran ─────────────────
+// ── What an assistant can ask Meran ───────────────────────────
 //
-// A Model Context Protocol server with two read-only tools:
+// A Model Context Protocol server with four read-only tools:
 //   get_latest_workout            the newest saved session
 //   list_workouts_since(since)    sessions on or after a day, oldest first
+//   get_today_plan                today in Riyadh: workout or rest, which
+//                                 workout, whether it is done, what it holds
+//   get_upcoming_schedule(days)   the days after today, the same way
 // There is no tool that writes; there is nothing here to write with.
+//
+// The first two are as they were when he linked (21 Dec 2026): same
+// names, same arguments, every key they answered with. The plan tools and
+// four more keys on a workout came on 22 Dec — under the same address,
+// the same sign-in and the same scope, so a link made before them reads
+// them without being made again. What the app has no record of is
+// answered null, never made up (shape.js NOT_RECORDED, plan.js).
 //
 // Stateless: every POST is answered on its own with a JSON body. It
 // speaks both eras of the protocol on the one endpoint —
@@ -14,9 +24,10 @@
 // Authentication is the caller's (core.js): nothing reaches this file
 // without a valid access token, whose link `read` is already bound to.
 
-import { cleanWorkout } from './shape.js'
+import { answerWorkout } from './shape.js'
+import { todayPlan, upcomingSchedule, UPCOMING_DEFAULT, UPCOMING_MAX, TIMEZONE, DAY_STARTS_AT } from './plan.js'
 
-export const SERVER_INFO = { name: 'meran-workouts', title: 'مران — سجل التمارين', version: '1.0.0' }
+export const SERVER_INFO = { name: 'meran-workouts', title: 'مران — سجل التمارين', version: '1.1.0' }
 export const MODERN = '2026-07-28'
 export const LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26']
 export const SUPPORTED = [MODERN, ...LEGACY]
@@ -25,9 +36,15 @@ export const SCOPE = 'workouts.read'
 const META_VERSION = 'io.modelcontextprotocol/protocolVersion'
 const META_SERVER = 'io.modelcontextprotocol/serverInfo'
 
-const INSTRUCTIONS = 'Meran (مران) is the user\'s own gym log. These tools read the workout sessions the user saved in the app: '
-  + 'the date, and for each exercise its sets with weight (kg) and reps. Read-only: nothing here can change or delete the log. '
-  + 'Use get_latest_workout for the most recent session and list_workouts_since for everything from a given day on.'
+const INSTRUCTIONS = 'Meran (مران) is the user\'s own gym app. These tools read two things from it. '
+  + '(1) The workout sessions the user saved: the date, and for each exercise its sets with weight (kg) and reps — '
+  + 'get_latest_workout for the most recent session, list_workouts_since for everything from a given day on. '
+  + '(2) The plan as the app works it out: get_today_plan says whether today is a workout or a rest day, which workout, '
+  + 'whether it is done, and its planned exercises with sets and target reps; get_upcoming_schedule gives the days after today the same way. '
+  + `«Today» is Meran\'s day in Riyadh (${TIMEZONE}), which turns at ${DAY_STARTS_AT}. `
+  + 'Read-only: nothing here can change or delete anything. '
+  + 'A field that is null was not recorded or is not known — say so, and never fill it in: Meran has no place to record energy, difficulty or notes, '
+  + 'and a plan is null until the phone has sent it or after a day that did not go to plan (the `note` says which).'
 
 const SET_SCHEMA = {
   type: 'object',
@@ -58,6 +75,87 @@ const WORKOUT_SCHEMA = {
   },
   required: ['date', 'exercises'],
 }
+// «إذا كانت مسجلة»: each is on every workout, and null when the app has no record of it.
+const NOT_RECORDED_NOTE = 'null when not recorded. Meran has no place to record this today, so it is always null; never guess it.'
+Object.assign(WORKOUT_SCHEMA.properties, {
+  energy_before: { type: ['integer', 'null'], description: `Energy rating before the workout; ${NOT_RECORDED_NOTE}` },
+  energy_after: { type: ['integer', 'null'], description: `Energy rating after the workout; ${NOT_RECORDED_NOTE}` },
+  difficulty: { type: ['integer', 'null'], description: `How hard the workout felt; ${NOT_RECORDED_NOTE}` },
+  notes: { type: ['string', 'null'], description: `The user\'s notes on the workout; ${NOT_RECORDED_NOTE}` },
+})
+
+const PLANNED_WORKOUT_SCHEMA = {
+  type: ['object', 'null'],
+  description: 'The planned workout of a workout day. null on a rest day, when the user has no plan in the app (he trains free), and when the plan is not known.',
+  properties: {
+    name: { type: ['string', 'null'], description: 'The plan\'s own name for the day, e.g. "Push A" — the type of workout.' },
+    name_ar: { type: 'string', description: 'The type of workout in Arabic as the app prints it, when it has one (دفع، سحب، أرجل…).' },
+    muscles: { type: 'array', items: { type: 'string' }, description: 'The muscle groups its exercises train, in order.' },
+    exercises: {
+      type: 'array',
+      description: 'The planned exercises, in order, as the session will run them (his saved swaps and his own rep targets applied).',
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Exercise name.' },
+          name_ar: { type: 'string', description: 'The same exercise in Arabic, when known.' },
+          sets: { type: ['integer', 'null'], description: 'Planned number of sets.' },
+          reps_min: { type: ['integer', 'null'], description: 'Low end of the target reps for each set.' },
+          reps_max: { type: ['integer', 'null'], description: 'High end of the target reps for each set.' },
+          reps_unit: { type: 'string', enum: ['seconds', 'minutes'], description: 'Present only for a timed exercise: the target is a time, not reps.' },
+        },
+        required: ['name', 'sets', 'reps_min', 'reps_max'],
+      },
+    },
+  },
+}
+const PLAN_ABOUT = {
+  timezone: { type: 'string', description: `Always ${TIMEZONE}.` },
+  day_starts_at: { type: 'string', description: `Meran's day turns at ${DAY_STARTS_AT} Riyadh time, not at midnight: a session at 1 a.m. belongs to the evening before.` },
+  has_plan: { type: ['boolean', 'null'], description: 'Whether the user follows a plan in the app. false: the days are still workout or rest, with no planned exercises. null: not known.' },
+  plan_status: {
+    type: 'string', enum: ['current', 'projected', 'unknown'],
+    description: 'current: the phone worked the plan out today. projected: it worked it out on an earlier day and every day since went as it expected. '
+      + 'unknown: the phone has not sent a plan, or a day since did not go to plan — then kind, done and workout are null and must not be guessed.',
+  },
+  plan_synced_at: { type: ['string', 'null'], description: 'When the phone last sent its plan (ISO 8601), or null if it never has.' },
+  note: { type: ['string', 'null'], description: 'Why something is null or projected, in plain words; null when there is nothing to add.' },
+}
+const TODAY_SCHEMA = {
+  type: 'object',
+  properties: {
+    date: { type: 'string', description: 'Today in Riyadh as Meran counts it, YYYY-MM-DD.' },
+    weekday: { type: 'string', description: 'The weekday of that date.' },
+    kind: { type: ['string', 'null'], enum: ['workout', 'rest', null], description: 'Whether today is a workout day or a rest day. null when not known.' },
+    done: { type: ['boolean', 'null'], description: 'On a workout day: whether a session has been saved today. null on a rest day and when not known.' },
+    workout: PLANNED_WORKOUT_SCHEMA,
+    ...PLAN_ABOUT,
+  },
+  required: ['date', 'kind', 'done', 'workout', 'plan_status'],
+}
+const UPCOMING_SCHEMA = {
+  type: 'object',
+  properties: {
+    from: { type: 'string', description: 'The first day asked for (tomorrow in Riyadh), YYYY-MM-DD.' },
+    days: {
+      type: 'array',
+      description: 'The days after today, in order. Empty when the plan is not known.',
+      items: {
+        type: 'object',
+        properties: {
+          date: { type: 'string', description: 'YYYY-MM-DD.' },
+          weekday: { type: 'string' },
+          kind: { type: 'string', enum: ['workout', 'rest'] },
+          workout: PLANNED_WORKOUT_SCHEMA,
+        },
+        required: ['date', 'kind', 'workout'],
+      },
+    },
+    count: { type: 'integer', description: 'How many days are in this answer.' },
+    ...PLAN_ABOUT,
+  },
+  required: ['from', 'days', 'count', 'plan_status'],
+}
 const OUTPUT_SCHEMA = {
   type: 'object',
   properties: {
@@ -74,7 +172,8 @@ export const TOOLS = [
   {
     name: 'get_latest_workout',
     title: 'آخر حصة في مران',
-    description: 'Read the most recent workout session saved in Meran (مران): its date and every exercise with its sets (weight in kg, reps). Read-only.',
+    description: 'Read the most recent workout session saved in Meran (مران): its date and every exercise with its sets (weight in kg, reps). '
+      + 'Also carries energy_before, energy_after, difficulty and notes, which are null when not recorded. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { title: 'آخر حصة في مران', ...READ_ONLY },
@@ -84,7 +183,8 @@ export const TOOLS = [
   {
     name: 'list_workouts_since',
     title: 'حصص مران من تاريخ',
-    description: 'Read the workout sessions saved in Meran (مران) on or after a given day, oldest first: each with its date and every exercise with its sets (weight in kg, reps). Read-only.',
+    description: 'Read the workout sessions saved in Meran (مران) on or after a given day, oldest first: each with its date and every exercise with its sets (weight in kg, reps). '
+      + 'Each also carries energy_before, energy_after, difficulty and notes, which are null when not recorded. Read-only.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -96,6 +196,36 @@ export const TOOLS = [
     },
     outputSchema: OUTPUT_SCHEMA,
     annotations: { title: 'حصص مران من تاريخ', ...READ_ONLY },
+    securitySchemes: SECURITY,
+    _meta: { securitySchemes: SECURITY },
+  },
+  {
+    name: 'get_today_plan',
+    title: 'خطة اليوم في مران',
+    description: `Read today's plan in Meran (مران), by Riyadh time (Meran's day turns at ${DAY_STARTS_AT}): whether today is a workout day or a rest day, `
+      + 'which workout (its name and muscle groups), whether it has been done, and the planned exercises with their sets and target reps. '
+      + 'Anything not known is null with a note saying why — never guess it. Read-only.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    outputSchema: TODAY_SCHEMA,
+    annotations: { title: 'خطة اليوم في مران', ...READ_ONLY },
+    securitySchemes: SECURITY,
+    _meta: { securitySchemes: SECURITY },
+  },
+  {
+    name: 'get_upcoming_schedule',
+    title: 'الجدول الجاي في مران',
+    description: 'Read the days after today in Meran (مران), in order: each a workout day or a rest day, and for a workout day which workout and its planned exercises with sets and target reps. '
+      + 'The days are as the app expects them if each planned workout is done on its day; a missed or an extra workout moves the days after it. '
+      + 'Empty with a note when the plan is not known — never guess it. For today itself use get_today_plan. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: { type: 'integer', minimum: 1, maximum: UPCOMING_MAX, description: `How many days to return, starting tomorrow (default ${UPCOMING_DEFAULT}).` },
+      },
+      additionalProperties: false,
+    },
+    outputSchema: UPCOMING_SCHEMA,
+    annotations: { title: 'الجدول الجاي في مران', ...READ_ONLY },
     securitySchemes: SECURITY,
     _meta: { securitySchemes: SECURITY },
   },
@@ -113,11 +243,23 @@ function toolResult(payload, isError = false) {
   }
 }
 
-async function callTool(name, args, read) {
+async function callTool(name, args, read, now) {
+  if (name === 'get_today_plan' || name === 'get_upcoming_schedule') {
+    const r = await read({ mode: 'plan' })
+    if (!r.ok && r.error === 'invalid_token') return { auth: true }
+    // A store that cannot answer for the plan is «not known», not an error to guess around.
+    const stored = { plan: r.ok ? r.plan : null, syncedAt: r.ok ? r.plan_updated_at || null : null, sessionDays: r.ok ? r.trained || [] : [], now }
+    if (name === 'get_today_plan') return { result: toolResult(todayPlan(stored)) }
+    const days = args?.days
+    if (days !== undefined && !(Number.isInteger(days) && days >= 1 && days <= UPCOMING_MAX)) {
+      return { result: toolResult(`\`days\` must be a whole number from 1 to ${UPCOMING_MAX}.`, true) }
+    }
+    return { result: toolResult(upcomingSchedule({ ...stored, days: days ?? UPCOMING_DEFAULT })) }
+  }
   if (name === 'get_latest_workout') {
     const r = await read({ mode: 'latest' })
     if (!r.ok) return { auth: true }
-    const workouts = (r.workouts || []).map(cleanWorkout).filter(Boolean)
+    const workouts = (r.workouts || []).map(answerWorkout).filter(Boolean)
     return { result: toolResult({ workouts, count: workouts.length }) }
   }
   if (name === 'list_workouts_since') {
@@ -128,7 +270,7 @@ async function callTool(name, args, read) {
     const limit = Number.isInteger(args?.limit) ? Math.min(200, Math.max(1, args.limit)) : 50
     const r = await read({ mode: 'since', since, limit })
     if (!r.ok) return r.error === 'invalid_token' ? { auth: true } : { result: toolResult('Could not read the log for that day.', true) }
-    const workouts = (r.workouts || []).map(cleanWorkout).filter(Boolean)
+    const workouts = (r.workouts || []).map(answerWorkout).filter(Boolean)
     return { result: toolResult({ workouts, count: workouts.length, has_more: !!r.more }) }
   }
   return { unknown: true }
@@ -140,9 +282,10 @@ async function callTool(name, args, read) {
  * @param {any} o.message   the parsed JSON body
  * @param {object} o.headers  lower-cased request headers
  * @param {(q: object) => Promise<object>} o.read  reads with the caller's token
+ * @param {number} [o.now]  the moment «today» is read at
  * @returns {Promise<{ status: number, body?: object, auth?: boolean }>}  `auth`: the token stopped being good
  */
-export async function handleMcp({ message, headers = {}, read }) {
+export async function handleMcp({ message, headers = {}, read, now = Date.now() }) {
   if (Array.isArray(message) || !message || typeof message !== 'object' || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
     return { status: 400, body: rpcError(message?.id, -32600, 'Invalid Request') }
   }
@@ -194,7 +337,7 @@ export async function handleMcp({ message, headers = {}, read }) {
       return done({ tools: TOOLS, ...(modern ? { ttlMs: 3600000, cacheScope: 'public' } : null) })
     case 'tools/call': {
       if (!params || typeof params.name !== 'string') return { status: 200, body: rpcError(id, -32602, 'Invalid params: a tool name is required') }
-      const out = await callTool(params.name, params.arguments, read)
+      const out = await callTool(params.name, params.arguments, read, now)
       if (out.auth) return { status: 401, auth: true }
       if (out.unknown) return { status: 200, body: rpcError(id, -32602, `Unknown tool: ${params.name}`) }
       return done(out.result)

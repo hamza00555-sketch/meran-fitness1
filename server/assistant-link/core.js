@@ -8,7 +8,7 @@
 //   the phone (same origin, holds the link's device key)
 //     POST link/start    begin a link (the first phone to do so owns the server)
 //     POST link/pair     a one-time pairing code to type on the consent page
-//     POST link/sync     the saved sessions, one way: phone → here
+//     POST link/sync     the saved sessions and the plan, one way: phone → here
 //     POST link/status   what is stored, who is linked, last read
 //     POST link/revoke   end it: the copy and every grant go
 //
@@ -18,17 +18,18 @@
 //     POST register      dynamic client registration
 //     GET  authorize     the consent page; POST: the answer
 //     POST token         code → tokens; refresh
-//     POST /mcp          the two read-only tools (mcp.js)
+//     POST /mcp          the read-only tools (mcp.js)
 //
 // The database is the authority (schema.sql): every `rpc` below hands the
 // caller's own secret to a function that checks it. This file holds no
 // secret and decides no access — it speaks the protocols.
 //
 // What an assistant can do here, in full: read the linked phone's saved
-// sessions in the shared shape (shape.js). There is no write path for it.
+// sessions and its plan in the shared shape (shape.js). There is no write
+// path for it.
 
 import { randomBytes, randomInt } from 'node:crypto'
-import { cleanWorkout } from './shape.js'
+import { cleanWorkout, cleanPlan } from './shape.js'
 import { handleMcp, SCOPE } from './mcp.js'
 import { consentPage, errorPage } from './authorize-page.js'
 
@@ -36,6 +37,7 @@ export const ACCESS_TTL = 3600                 // an hour
 export const REFRESH_TTL = 90 * 24 * 3600      // ninety days, renewed at each refresh
 export const PAIR_TTL = 600                    // ten minutes to type the code
 export const CODE_TTL = 120
+export const PLAN_MAX_BYTES = 150000           // today and two weeks of days are a tenth of this
 
 // Where an authorization code may be sent: ChatGPT's own callbacks, and
 // nothing else unless the deployment adds to it (tests do).
@@ -87,8 +89,9 @@ function withParams(uri, params) {
  * @param {string} cfg.origin  the canonical public origin, e.g. https://meran-fitness1.vercel.app
  * @param {(name: string, payload: object) => Promise<object>} cfg.rpc  calls a schema.sql function
  * @param {string[]} [cfg.extraRedirects]  more allowed redirect URIs (exact, or a prefix ending in *)
+ * @param {() => number} [cfg.now]  the clock «today» is read from (tests set it)
  */
-export function createLinkServer({ origin, rpc, extraRedirects = [] }) {
+export function createLinkServer({ origin, rpc, extraRedirects = [], now = () => Date.now() }) {
   const base = String(origin || '').replace(/\/+$/, '')
   const api = `${base}/api/assistant`
   const mcpUrl = `${base}/mcp`
@@ -155,8 +158,16 @@ export function createLinkServer({ origin, rpc, extraRedirects = [] }) {
         upsert.push({ id: sid, day: data.date, seq, data })
       }
       const remove = (Array.isArray(body.remove) ? body.remove.slice(0, 500) : []).map(x => str(String(x ?? ''), 64)).filter(Boolean)
-      const r = await rpc('ml_sync', { link_id: id, device_key: key, upsert, remove })
-      return r.ok ? json(200, { ok: true, count: r.count }) : fail(r)
+      // The plan rides along when the phone sends one (an older app sends
+      // none, and the stored one stays): only the shared shape is stored,
+      // and one too large to be a plan is left out rather than failing
+      // the sessions it came with. `plan: true` is the store saying it
+      // kept it — a store that does not know plans yet says nothing, and
+      // the phone offers it again.
+      const cleaned = body.plan == null ? null : cleanPlan(body.plan)
+      const plan = cleaned && JSON.stringify(cleaned).length <= PLAN_MAX_BYTES ? cleaned : null
+      const r = await rpc('ml_sync', { link_id: id, device_key: key, upsert, remove, ...(plan ? { plan } : null) })
+      return r.ok ? json(200, { ok: true, count: r.count, ...(plan && r.plan === true ? { plan: true } : null) }) : fail(r)
     }
     if (route === 'link/status') {
       const r = await rpc('ml_status', { link_id: id, device_key: key })
@@ -282,7 +293,7 @@ export function createLinkServer({ origin, rpc, extraRedirects = [] }) {
     const ok = await read({ mode: 'check' })
     if (!ok.ok) return json(401, { error: 'invalid_token' }, challenge('invalid_token'))
     if (req.body === undefined) return json(400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
-    const out = await handleMcp({ message: req.body, headers: req.headers, read })
+    const out = await handleMcp({ message: req.body, headers: req.headers, read, now: now() })
     if (out.auth) return json(401, { error: 'invalid_token' }, challenge('invalid_token'))
     if (!out.body) return { status: out.status, headers: { 'Cache-Control': 'no-store' }, body: '' }
     return json(out.status, out.body)

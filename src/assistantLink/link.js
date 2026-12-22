@@ -2,13 +2,16 @@
 // Hamza links an assistant himself (الإعدادات › الخصوصية › ربط المساعد);
 // from then on a copy of his saved sessions — the shared shape only
 // (project.js) — is kept up to date on Meran's private server, where the
-// linked assistant may read it. Nothing here runs until he starts a link,
-// and nothing here ever writes to his log: the sync is one way, phone →
-// server.
+// linked assistant may read it; and with it his plan as the app works it
+// out, today and the days ahead (plan.js; since 22 Dec 2026, at his
+// request). Nothing here runs until he starts a link, and nothing here
+// ever writes to his log or his plan: the sync is one way, phone → server.
 //
-//   the link    { id, key, since, createdAt, synced, lastSyncAt, count, mcpUrl }
+//   the link    { id, key, since, createdAt, synced, lastSyncAt, count, mcpUrl, planMark }
 //               under LINK_KEY, per user. `key` is this phone's secret for
-//               the link; the server keeps only its hash.
+//               the link; the server keeps only its hash. `planMark` says
+//               which plan the server already holds, so an unchanged one
+//               is not sent again.
 //   owner       this device's claim on the server, under OWNER_KEY.
 //   revokes     [{ id, key }] under REVOKES_KEY, for the whole device: a
 //               link he ended that the server has not confirmed yet (no
@@ -20,7 +23,8 @@
 import { ls } from '../utils.js'
 import { todayKey } from '../day.js'
 import { LINK_API } from './config.js'
-import { planSync } from './project.js'
+import { planSync, mark } from './project.js'
+import { planSnapshot } from './plan.js'
 
 export const LINK_KEY = 'meran_assistant_link'
 export const REVOKES_KEY = 'meran_assistant_revokes'
@@ -89,6 +93,7 @@ const lost = (r) => r.error === 'gone' || r.error === 'denied'
 
 // ── the sync: one way, phone → server ──
 let latest = null       // { sessions, mapping } as App last had them
+let latestPlan = null   // what the plan is worked out from, as App last had it (plan.js planSnapshot)
 let timer = 0
 let running = false
 let again = false
@@ -96,9 +101,30 @@ let again = false
 /** App calls this whenever the saved sessions change. Does nothing without a link. */
 export function noteSessions(sessions, mapping) {
   latest = { sessions, mapping }
+  soon()
+}
+
+/** App calls this whenever what the plan is worked out from changes — or the day turns. Does nothing without a link. */
+export function notePlan(inputs) {
+  latestPlan = inputs || null
+  soon()
+}
+
+function soon() {
   if (!readLink()) return
   clearTimeout(timer)
   timer = setTimeout(() => { syncNow() }, 1500)
+}
+
+/** The plan to send, with its mark — or null (none known, or it could not be worked out: the sessions still go). */
+function planToSend() {
+  if (!latestPlan) return null
+  try {
+    const data = planSnapshot(latestPlan)
+    return data ? { data, mark: mark(JSON.stringify(data)) } : null
+  } catch {
+    return null
+  }
 }
 
 /** Brings the server's copy up to date. Resolves to how it went. */
@@ -111,11 +137,15 @@ export async function syncNow() {
   try {
     const { upsert, remove, marks } = planSync({ sessions: latest.sessions, mapping: latest.mapping, since: link.since, synced: link.synced || {} })
     const synced = { ...(link.synced || {}) }
+    // The plan rides on the first request, and only when it is not the one the server holds.
+    const plan = planToSend()
+    const planDue = !!plan && plan.mark !== link.planMark
     const rounds = Math.max(1, Math.ceil(upsert.length / BATCH))
-    for (let i = 0; i < rounds && (upsert.length || remove.length); i++) {
+    for (let i = 0; i < rounds && (upsert.length || remove.length || planDue); i++) {
       const batch = upsert.slice(i * BATCH, (i + 1) * BATCH)
       const gone = i === 0 ? remove : []
-      const r = await post('link/sync', { link_id: link.id, device_key: link.key, upsert: batch, remove: gone })
+      const withPlan = i === 0 && planDue
+      const r = await post('link/sync', { link_id: link.id, device_key: link.key, upsert: batch, remove: gone, ...(withPlan ? { plan: plan.data } : null) })
       // Ended meanwhile (or switched to another link): this run's answer is not for it.
       if (readLink()?.id !== link.id) return { ok: false, error: 'ended' }
       if (!r.ok) {
@@ -127,7 +157,8 @@ export async function syncNow() {
       }
       for (const p of batch) synced[p.id] = marks[p.id]
       for (const id of gone) delete synced[id]
-      writeLink({ ...readLink(), synced, count: r.count, lastSyncAt: Date.now(), lastError: null })
+      // `plan: true` is the server saying it kept it (one that does not know plans yet says nothing, and it is offered again).
+      writeLink({ ...readLink(), synced, count: r.count, lastSyncAt: Date.now(), lastError: null, ...(withPlan && r.plan === true ? { planMark: plan.mark } : null) })
     }
   } finally {
     running = false
@@ -239,4 +270,4 @@ export function startLinkRuntime() {
   return () => window.removeEventListener('online', wake)
 }
 
-export const __resetForTests = () => { latest = null; clearTimeout(timer); running = false; again = false; listeners.clear(); version = 0 }
+export const __resetForTests = () => { latest = null; latestPlan = null; clearTimeout(timer); running = false; again = false; listeners.clear(); version = 0 }

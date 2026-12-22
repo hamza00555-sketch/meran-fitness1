@@ -374,6 +374,7 @@ export default function App() {
   const linkRuntime = useRef(null)
   const linkSeen = useRef(null)
   linkSeen.current = { sessions, exerciseMapping }
+  const linkPlan = useRef(null)   // what today's plan is worked out from (set below, once the day is known)
   useEffect(() => {
     if (!ASSISTANT_LINK_ENABLED) return undefined
     let stop = null, gone = false
@@ -381,6 +382,7 @@ export default function App() {
       if (gone) return
       linkRuntime.current = m
       m.noteSessions(linkSeen.current.sessions, linkSeen.current.exerciseMapping)
+      m.notePlan(linkPlan.current)
       stop = m.startLinkRuntime()
     }).catch(() => {})
     return () => { gone = true; stop?.() }
@@ -871,6 +873,12 @@ export default function App() {
   const calendarToday = todayKey()
   const streakToday = activeDay && activeDay < calendarToday ? activeDay : calendarToday
   const recovery = computeRecovery(sessions, recoveryCfg, streakToday)
+  // «ربط المساعد»: the linked assistant may also read his plan — today and
+  // the days ahead (src/assistantLink/plan.js). Watched like the sessions
+  // above: read here, worked out and sent by the link, nothing stored.
+  linkPlan.current = { sessions, plan, planIndex, subs: exerciseSubs, mapping: exerciseMapping, repTarget, config: recoveryCfg, today: streakToday }
+  useEffect(() => { linkRuntime.current?.notePlan(linkPlan.current) },
+    [sessions, plan, planIndex, exerciseSubs, exerciseMapping, repTarget, recoveryCfg, streakToday])
 
   // ── Record what the engine already decided ───────────────────
   // The engine spends credits itself while it replays the calendar, so

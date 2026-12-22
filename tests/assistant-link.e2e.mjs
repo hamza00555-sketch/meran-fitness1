@@ -12,7 +12,7 @@
 // A stand-in plays the assistant: it does exactly what ChatGPT does with
 // a custom MCP server that asks for OAuth — discovers the server from the
 // 401, registers, opens Meran's consent page in its own browser, and
-// calls the two tools. It is NOT ChatGPT, and this run says nothing about
+// calls the tools. It is NOT ChatGPT, and this run says nothing about
 // whether Hamza's plan lets him add the server there.
 //
 // What it answers:
@@ -20,6 +20,9 @@
 //        · nothing is sent before he confirms
 //        · a workout saved from the session screen reaches the assistant
 //          with no step by hand, in the shared shape only
+//        · today's plan and the days ahead reach it too (22 Dec 2026):
+//          the day Home shows, its planned exercises, sets and reps, and
+//          «done» once the session is saved — with his plan untouched
 //        · «إلغاء الربط» stops the reading at once
 //        · saving a workout is what it always was
 //   off  · a build without the switch has no «الخصوصية» row and makes no
@@ -28,8 +31,8 @@
 import { chromium, devices } from '/opt/node22/lib/node_modules/playwright/index.mjs'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
-import { APP_VERSION, ACHIEVEMENTS } from '../src/constants.js'
-import { SHARED_KEYS } from '../server/assistant-link/shape.js'
+import { APP_VERSION, ACHIEVEMENTS, BUILT_IN_PLANS } from '../src/constants.js'
+import { SHARED_KEYS, PLAN_KEYS, NOT_RECORDED } from '../server/assistant-link/shape.js'
 import { startDevServer } from '../scripts/assistant-link-dev.mjs'
 
 const MODE = process.env.ASSISTANT_LINK === 'off' ? 'off' : 'on'
@@ -51,8 +54,13 @@ const OLD = {
   id: Date.UTC(2026, 10, 3), date: new Date(2026, 10, 3, 18).toISOString(), duration: 2700, name: 'Pull — قديم',
   exercises: [{ id: 'o', muscle: 'Back', name: 'Lat Pulldown', sets: [{ weight: '55', reps: '10', done: true }] }],
 }
+// The plan he is on, at its second day (Pull): a ready-made one, as the app stores it once chosen.
+const PLAN = { ...BUILT_IN_PLANS[0], startDate: '2026-01-01' }
+const PLAN_AT = 1
 const ACTIVE = () => ({
   id: Date.now() - 5 * 60000, date: new Date().toISOString(), name: 'Push — حصة وهمية', notes: 'ملاحظة خاصة ما تطلع',
+  // Today's plan day, started from Home: what a planned session carries.
+  planDayName: PLAN.weeklySchedule[PLAN_AT].name, planDayIndex: PLAN_AT, planId: PLAN.planId,
   exercises: [
     { id: 'a', muscle: 'Chest', name: 'Hammer Strength Machine Bench Press',
       sets: [{ weight: '75', reps: '12', done: false }, { weight: '75', reps: '12', done: false }] },
@@ -63,6 +71,7 @@ const SEED = {
   hf_sessions: [OLD], hf_profile: { name: 'حمزة', weight: 82 }, hf_onboarded: true, hf_pack_prompted: true,
   hf_seen_version: '2.2', meran_seen_version: APP_VERSION, hf_weights_reset_v2: true,
   hf_unlocked: ACHIEVEMENTS.map(a => a.id), hf_xp: 4200,
+  hf_plan: PLAN, hf_plan_index: PLAN_AT,
 }
 
 async function phone() {
@@ -155,8 +164,8 @@ if (MODE === 'on') {
 
   // ── not linked: what would be read, and a confirm before anything ──
   const before = await page.locator('.st').innerText()
-  ok('page: says what is read — date, names, weights, sets and reps',
-    ['تاريخ الحصة', 'أسماء التمارين', 'الأوزان ووحداتها', 'الجولات والعدّات'].every(t => before.includes(t)), before)
+  ok('page: says what is read — date, names, weights, sets and reps, and his plan',
+    ['تاريخ الحصة', 'أسماء التمارين', 'الأوزان ووحداتها', 'الجولات والعدّات', 'خطتك', 'تمرين اليوم أو راحة'].every(t => before.includes(t)), before)
   ok('page: says it is read-only', /قراءة بس/.test(before) && /ما يعدّل ولا يحذف/.test(before))
   ok('page: «الحصص الجديدة بس» is the choice it opens with',
     await page.locator('[role="radio"][aria-checked="true"]').innerText().then(t => /الحصص الجديدة بس/.test(t)))
@@ -164,7 +173,8 @@ if (MODE === 'on') {
   await page.screenshot({ path: `${OUT}/2-not-linked.png`, fullPage: true })
 
   await page.getByTestId('al-start').click(); await settle(page, 500)
-  ok('confirm: a sheet asks «تبدأ الربط؟» first', await page.locator('.k-sheet').last().innerText().then(t => /تبدأ الربط؟/.test(t)))
+  ok('confirm: a sheet asks «تبدأ الربط؟» first, and names the plan with the sessions',
+    await page.locator('.k-sheet').last().innerText().then(t => /تبدأ الربط؟/.test(t) && /خطتك/.test(t)))
   ok('confirm: nothing has been sent yet', calls.every(c => c.path === '/api/assistant/health'), JSON.stringify(calls))
   await page.screenshot({ path: `${OUT}/3-confirm.png` })
   // «رجوع» leaves everything as it was.
@@ -220,8 +230,8 @@ if (MODE === 'on') {
   consent.on('pageerror', e => consentErrors.push(String(e)))
   await consent.goto(authUrl.toString(), { waitUntil: 'domcontentloaded' })
   const asked = await consent.locator('main').innerText()
-  ok('consent: Meran\'s own page, in Arabic, names the assistant and says read-only',
-    /الدوت \(بديل للاختبار\)/.test(asked) && /قراءة فقط/.test(asked) && await consent.evaluate(() => document.documentElement.dir === 'rtl' && document.documentElement.lang === 'ar'), asked)
+  ok('consent: Meran\'s own page, in Arabic, names the assistant, says read-only, and lists the plan too',
+    /الدوت \(بديل للاختبار\)/.test(asked) && /قراءة فقط/.test(asked) && /خطتك: تمرين اليوم أو راحة/.test(asked) && await consent.evaluate(() => document.documentElement.dir === 'rtl' && document.documentElement.lang === 'ar'), asked)
   ok('consent: no token or key in its address', !/access_token|device_key|pair/.test(consent.url()))
   await consent.screenshot({ path: `${OUT}/5-consent.png` })
 
@@ -249,14 +259,54 @@ if (MODE === 'on') {
   ok('assistant: signed in', !!tok.access_token && tok.token_type === 'Bearer' && tok.scope === 'workouts.read', JSON.stringify(Object.keys(tok)))
 
   const list = await (await rpc(tok.access_token, { jsonrpc: '2.0', id: 2, method: 'tools/list' })).json()
-  ok('assistant: two tools, both read-only',
-    list.result.tools.map(t => t.name).join() === 'get_latest_workout,list_workouts_since' && list.result.tools.every(t => t.annotations.readOnlyHint === true))
+  ok('assistant: four tools, all read-only',
+    list.result.tools.map(t => t.name).join() === 'get_latest_workout,list_workouts_since,get_today_plan,get_upcoming_schedule' && list.result.tools.every(t => t.annotations.readOnlyHint === true))
   const empty = await tool(tok.access_token, 'get_latest_workout')
   ok('assistant: nothing to read yet — the old session was not shared', empty.status === 200 && empty.out.count === 0, JSON.stringify(empty.out))
 
   // The app now shows who is linked.
   await page.waitForFunction(() => /مربوط/.test(document.querySelector('.st')?.innerText || '') && /الدوت/.test(document.querySelector('.st')?.innerText || ''), null, { timeout: 12000 }).catch(() => {})
   ok('app: shows the assistant as linked', /الدوت \(بديل للاختبار\)/.test(await page.locator('.st').innerText()))
+
+  // ── today's plan and the days ahead, as the app itself shows them ──
+  const planDay = PLAN.weeklySchedule[PLAN_AT]
+  const planBefore = await page.evaluate(() => [localStorage.getItem('hf_plan'), localStorage.getItem('hf_plan_index'), localStorage.getItem('hf_recovery'), localStorage.getItem('hf_exercise_subs')])
+  let plan = null
+  for (let i = 0; i < 16 && plan?.plan_status !== 'current'; i++) { await settle(page, 400); plan = (await tool(tok.access_token, 'get_today_plan')).out }
+  const riyadhToday = new Date(Date.now()).toISOString().slice(0, 10)       // Riyadh's day turns at 03:00 = midnight UTC
+  ok('plan: the phone sent it by itself, and today is read by Riyadh\'s clock', plan?.plan_status === 'current' && plan.date === riyadhToday && plan.timezone === 'Asia/Riyadh', JSON.stringify(plan).slice(0, 300))
+  ok('plan: today is a workout, not done yet — the plan day he is on', plan?.kind === 'workout' && plan.done === false && plan.workout?.name === planDay.name, JSON.stringify([plan?.kind, plan?.done, plan?.workout?.name]))
+  ok('plan: its exercises, in the plan\'s order, with the Arabic names',
+    plan?.workout?.exercises.map(e => e.name).join() === planDay.exercises.map(e => e.name).join() && plan.workout.exercises.every(e => /[\u0600-\u06FF]/.test(e.name_ar || '')),
+    JSON.stringify(plan?.workout?.exercises.map(e => e.name)))
+  ok('plan: sets from the plan, and the reps he aims for (his Settings: 12 to 15)',
+    plan?.workout?.exercises.map(e => e.sets).join() === planDay.exercises.map(e => e.sets || 3).join() && plan.workout.exercises.every(e => e.reps_min === 12 && e.reps_max === 15),
+    JSON.stringify(plan?.workout?.exercises.map(e => [e.sets, e.reps_min, e.reps_max])))
+  // The same day Home shows: its word on the stage.
+  await page.goto(APP, { waitUntil: 'domcontentloaded' }); await settle(page, 1500)
+  const homeNow = await page.locator('.hm').innerText()
+  ok('plan: the kind of workout is the word Home prints for today', !!plan?.workout?.name_ar && homeNow.includes(plan.workout.name_ar), `${plan?.workout?.name_ar} · ${homeNow.slice(0, 160)}`)
+  const ahead = (await tool(tok.access_token, 'get_upcoming_schedule')).out
+  ok('plan: the days ahead — seven, dated from tomorrow, each a workout or a rest',
+    ahead?.count === 7 && ahead.days.every(d => /^\d{4}-\d{2}-\d{2}$/.test(d.date) && ['workout', 'rest'].includes(d.kind)) && ahead.days[0].date > plan.date
+    && ahead.days.some(d => d.kind === 'rest') && ahead.days.filter(d => d.kind === 'workout').every(d => d.workout?.exercises.length > 0),
+    JSON.stringify(ahead?.days.map(d => [d.date, d.kind, d.workout?.name])))
+  ok('plan: the next workouts follow the plan\'s order', ahead?.days.filter(d => d.kind === 'workout').slice(0, 2).map(d => d.workout.name).join('|')
+    === [2, 3].map(i => PLAN.weeklySchedule[i % PLAN.weeklySchedule.length].name).join('|'))
+  const planWire = calls.filter(c => c.path === '/api/assistant/link/sync' && c.body).map(c => JSON.parse(c.body).plan).filter(Boolean)
+  const strayKeys = []
+  for (const sent of planWire) {
+    for (const k of Object.keys(sent)) if (!PLAN_KEYS.plan.includes(k)) strayKeys.push(k)
+    for (const d of sent.days) {
+      for (const k of Object.keys(d)) if (!PLAN_KEYS.day.includes(k)) strayKeys.push(k)
+      for (const k of Object.keys(d.workout || {})) if (!PLAN_KEYS.workout.includes(k)) strayKeys.push(k)
+      for (const e of d.workout?.exercises || []) for (const k of Object.keys(e)) if (!PLAN_KEYS.exercise.includes(k)) strayKeys.push(k)
+    }
+  }
+  ok('plan: what left the phone is the plan\'s days and nothing else — no weights, no rest seconds, no name',
+    planWire.length >= 1 && strayKeys.length === 0 && !/"weight"|restSeconds|حمزة|"82"|planId|startDate/.test(JSON.stringify(planWire)), strayKeys.join())
+  ok('plan: reading it changed nothing he stored — plan, place in it, rest settings, swaps',
+    JSON.stringify(await page.evaluate(() => [localStorage.getItem('hf_plan'), localStorage.getItem('hf_plan_index'), localStorage.getItem('hf_recovery'), localStorage.getItem('hf_exercise_subs')])) === JSON.stringify(planBefore))
 
   // ── a workout saved in Meran reaches it with no step by hand ──
   const syncsBefore = calls.filter(c => c.path === '/api/assistant/link/sync').length
@@ -276,8 +326,9 @@ if (MODE === 'on') {
     ok('fetch: sets, weights with their unit, reps',
       JSON.stringify(got.exercises[0].sets) === JSON.stringify([{ weight: 75, unit: 'kg', reps: 12 }, { weight: 75, unit: 'kg', reps: 12 }])
       && JSON.stringify(got.exercises[1].sets) === JSON.stringify([{ weight: 40, unit: 'kg', reps: 12 }]), JSON.stringify(got.exercises.map(e => e.sets)))
+    ok('fetch: energy, difficulty and notes are named and null — the app records none', NOT_RECORDED.every(k => k in got && got[k] === null), JSON.stringify(NOT_RECORDED.map(k => got[k])))
     const extra = []
-    for (const k of Object.keys(got)) if (!SHARED_KEYS.workout.includes(k)) extra.push(k)
+    for (const k of Object.keys(got)) if (!SHARED_KEYS.workout.includes(k) && !NOT_RECORDED.includes(k)) extra.push(k)
     for (const e of got.exercises) {
       for (const k of Object.keys(e)) if (!SHARED_KEYS.exercise.includes(k)) extra.push(k)
       for (const s of e.sets) for (const k of Object.keys(s)) if (!SHARED_KEYS.set.includes(k)) extra.push(k)
@@ -289,6 +340,14 @@ if (MODE === 'on') {
   const wire = sent.map(c => c.body).join('')
   ok('sync: his name, his weight, the note and the session title never left the phone',
     !/حمزة|ملاحظة خاصة|حصة وهمية|"notes"|"duration"|"muscle"|"82"/.test(wire), wire.slice(0, 300))
+  // Today's plan now says done — and it is still the day he trained, not the next one.
+  let after = null
+  for (let i = 0; i < 16 && !(after?.done === true && after?.plan_status === 'current'); i++) { await settle(page, 400); after = (await tool(tok.access_token, 'get_today_plan')).out }
+  ok('plan: once the session is saved, today reads done — same workout', after?.kind === 'workout' && after.done === true && after.workout?.name === planDay.name, JSON.stringify([after?.kind, after?.done, after?.workout?.name]))
+  ok('plan: the app moved to its next day by itself, as it always does', (await stored(page, 'hf_plan_index')) === PLAN_AT + 1 && JSON.stringify(await stored(page, 'hf_plan')) === JSON.stringify(JSON.parse(planBefore[0])))
+  const aheadAfter = (await tool(tok.access_token, 'get_upcoming_schedule', { days: 14 })).out
+  ok('plan: and the days ahead still start with the workout after it', aheadAfter?.count === 14 && aheadAfter.days.find(d => d.kind === 'workout')?.workout.name === PLAN.weeklySchedule[(PLAN_AT + 1) % PLAN.weeklySchedule.length].name,
+    JSON.stringify(aheadAfter?.days.slice(0, 4).map(d => [d.kind, d.workout?.name])))
   const since = await tool(tok.access_token, 'list_workouts_since', { since: '2000-01-01' })
   ok('fetch: «since» a date returns the same one session — the old one is not there', since.out.count === 1 && since.out.workouts[0].date === link.since, JSON.stringify(since.out.workouts.map(w => w.date)))
   const today = await tool(tok.access_token, 'list_workouts_since', { since: link.since })

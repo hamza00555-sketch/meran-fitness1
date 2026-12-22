@@ -89,9 +89,32 @@ try {
   const info = client.getServerVersion?.()
   ok('the server introduces itself', info?.name === 'meran-workouts', JSON.stringify(info))
   const tools = await client.listTools()
-  ok('tools/list: the two read-only tools, schemas accepted by the library', tools.tools.map(t => t.name).join() === 'get_latest_workout,list_workouts_since' && tools.tools.every(t => t.annotations?.readOnlyHint === true))
+  ok('tools/list: the four read-only tools, schemas accepted by the library', tools.tools.map(t => t.name).join() === 'get_latest_workout,list_workouts_since,get_today_plan,get_upcoming_schedule' && tools.tools.every(t => t.annotations?.readOnlyHint === true))
   const latest = await client.callTool({ name: 'get_latest_workout', arguments: {} })
   ok('get_latest_workout: the session, and it passes the tool\'s own output schema', latest.structuredContent?.workouts?.[0]?.date === '2026-12-21' && latest.structuredContent.workouts[0].exercises[0].sets[0].unit === 'kg', JSON.stringify(latest.structuredContent))
+  ok('get_latest_workout: energy, difficulty and notes are there and null', ['energy_before', 'energy_after', 'difficulty', 'notes'].every(k => latest.structuredContent?.workouts?.[0]?.[k] === null))
+
+  // The plan: before the phone has sent one (every field null), and after — both against the tools' own output schemas.
+  const unknown = await client.callTool({ name: 'get_today_plan', arguments: {} }).catch(e => ({ thrown: String(e) }))
+  ok('get_today_plan with no plan yet: nulls and a note, and the library accepts it', unknown.isError !== true && unknown.structuredContent?.kind === null && unknown.structuredContent.workout === null && unknown.structuredContent.plan_status === 'unknown' && !!unknown.structuredContent.note, JSON.stringify(unknown).slice(0, 300))
+  const none = await client.callTool({ name: 'get_upcoming_schedule', arguments: {} }).catch(e => ({ thrown: String(e) }))
+  ok('get_upcoming_schedule with no plan yet: an empty list', none.isError !== true && none.structuredContent?.count === 0 && Array.isArray(none.structuredContent.days), JSON.stringify(none).slice(0, 300))
+  const day = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10)     // Riyadh's day turns at 03:00 = midnight UTC
+  const workout = (name) => ({ name, name_ar: 'سحب', muscles: ['Back', 'Biceps'], exercises: [
+    { name: 'Lat Pulldown', name_ar: 'سحب عالي', sets: 4, reps_min: 12, reps_max: 15 }, { name: 'Plank', sets: 2, reps_min: 30, reps_max: 45, reps_unit: 'seconds' }] })
+  const sentPlan = await post('link/sync', { ...phone, plan: { v: 1, today: day(0), has_plan: true, days: [
+    { date: day(0), kind: 'workout', done: false, workout: workout('Pull A') }, { date: day(1), kind: 'rest' },
+    { date: day(2), kind: 'workout', workout: workout('Legs') }, { date: day(3), kind: 'workout', workout: null }] } })
+  ok('the phone sends a plan', sentPlan.status === 200 && sentPlan.plan === true, JSON.stringify(sentPlan))
+  const todayPlan = await client.callTool({ name: 'get_today_plan', arguments: {} }).catch(e => ({ thrown: String(e) }))
+  ok('get_today_plan: today\'s workout with its exercises, and it passes the tool\'s own output schema',
+    todayPlan.isError !== true && todayPlan.structuredContent?.kind === 'workout' && todayPlan.structuredContent.done === false && todayPlan.structuredContent.workout.exercises.length === 2
+    && todayPlan.structuredContent.plan_status === 'current', JSON.stringify(todayPlan).slice(0, 300))
+  const ahead = await client.callTool({ name: 'get_upcoming_schedule', arguments: { days: 3 } }).catch(e => ({ thrown: String(e) }))
+  ok('get_upcoming_schedule: the three days after, a rest and two workouts (one with nothing planned)',
+    ahead.isError !== true && ahead.structuredContent?.days.map(d => d.kind).join() === 'rest,workout,workout' && ahead.structuredContent.days[2].workout === null, JSON.stringify(ahead).slice(0, 300))
+  const tooMany = await client.callTool({ name: 'get_upcoming_schedule', arguments: { days: 60 } }).catch(e => ({ thrown: String(e) }))
+  ok('a number of days out of range is an error the model can read', tooMany.isError === true || !!tooMany.thrown, JSON.stringify(tooMany).slice(0, 160))
   const since = await client.callTool({ name: 'list_workouts_since', arguments: { since: '2026-12-01', limit: 10 } })
   ok('list_workouts_since: the same session', since.structuredContent?.count === 1 && since.isError !== true)
   const bad = await client.callTool({ name: 'list_workouts_since', arguments: { since: 'last week' } }).catch(e => ({ thrown: String(e) }))

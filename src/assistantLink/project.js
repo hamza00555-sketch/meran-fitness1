@@ -36,7 +36,7 @@ export function projectSession(session, mapping = {}) {
 }
 
 // Two small hashes side by side: enough to tell «this session changed».
-function mark(text) {
+export function mark(text) {
   let a = 0x811c9dc5, b = 5381
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i)

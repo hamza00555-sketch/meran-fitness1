@@ -3,7 +3,8 @@
 // from here and nowhere else: «حط زر ربط المساعد بعيد عن المتناول … لا
 // يبدأ الربط إلا بعد تأكيدي». Two states:
 //
-//   not linked   what would be read, from which session on, one button —
+//   not linked   what would be read (his sessions, and since 22 Dec 2026
+//                his plan too), from which session on, one button —
 //                and a confirm sheet before anything leaves the phone.
 //   linked       the server address and a one-time code to give the
 //                assistant, what the server holds, and «إلغاء الربط».
@@ -131,7 +132,7 @@ export function AssistantLinkSection({ sessions = [] }) {
         {error && <Banner tone="danger" icon={Warning} title={error} className="st-notice" />}
 
         <p className="st-lede">
-          يخلّي مساعدك (مثل الدوت في ChatGPT) يقرأ حصصك المحفوظة بنفسه بعد كل تمرين. قراءة بس: ما يعدّل ولا يحذف.
+          يخلّي مساعدك (مثل الدوت في ChatGPT) يقرأ حصصك المحفوظة وخطتك بنفسه. قراءة بس: ما يعدّل ولا يحذف.
         </p>
 
         <ListGroup header="وش يقرأ" footer="ولا شي غيرها: لا اسمك ولا قياساتك ولا صورك ولا ملاحظاتك.">
@@ -139,6 +140,7 @@ export function AssistantLinkSection({ sessions = [] }) {
           <ListRow leading={ShieldCheck} title="أسماء التمارين" />
           <ListRow leading={ShieldCheck} title="الأوزان ووحداتها" />
           <ListRow leading={ShieldCheck} title="الجولات والعدّات" />
+          <ListRow leading={ShieldCheck} title="خطتك" subtitle="تمرين اليوم أو راحة، والجدول الجاي، وتمارينه بمجموعاتها وعدّاتها" />
         </ListGroup>
 
         <CheckList header="من أي حصة؟">
@@ -159,8 +161,8 @@ export function AssistantLinkSection({ sessions = [] }) {
         <ConfirmSheet open={ask === 'start'} onClose={() => setAsk(null)}
           title="تبدأ الربط؟"
           message={history
-            ? 'نسخة من كل حصصك (التاريخ، التمارين، الأوزان، الجولات والعدّات) تنحفظ على سيرفر مران الخاص وتتحدّث بعد كل تمرين. تلغيها من هنا أي وقت وتنحذف.'
-            : 'من اليوم، نسخة من كل حصة تحفظها (التاريخ، التمارين، الأوزان، الجولات والعدّات) تنحفظ على سيرفر مران الخاص. تلغيها من هنا أي وقت وتنحذف.'}
+            ? 'نسخة من كل حصصك (التاريخ، التمارين، الأوزان، الجولات والعدّات) ومن خطتك (تمرين اليوم والجدول الجاي) تنحفظ على سيرفر مران الخاص وتتحدّث بعد كل تمرين. تلغيها من هنا أي وقت وتنحذف.'
+            : 'من اليوم، نسخة من كل حصة تحفظها (التاريخ، التمارين، الأوزان، الجولات والعدّات) ومن خطتك (تمرين اليوم والجدول الجاي) تنحفظ على سيرفر مران الخاص. تلغيها من هنا أي وقت وتنحذف.'}
           confirmLabel="ابدأ الربط" onConfirm={begin} />
       </>
     )
@@ -181,7 +183,7 @@ export function AssistantLinkSection({ sessions = [] }) {
         </Banner>
       )}
 
-      <ListGroup header="الحالة" footer={link.since ? <Ar>{`يشارك الحصص من ${link.since} وطالع.`}</Ar> : 'يشارك سجلك كله.'}>
+      <ListGroup header="الحالة" footer={link.since ? <Ar>{`يشارك الحصص من ${link.since} وطالع، وخطتك.`}</Ar> : 'يشارك سجلك كله، وخطتك.'}>
         <ListRow leading={ShieldCheck} title={assistants.length ? 'مربوط' : 'جاهز للربط'}
           subtitle={assistants.length ? assistants.map(a => a.name).join('، ') : 'ما انربط مساعد للحين'} />
         <ListRow title="حصص على السيرفر" trailing={<Num>{count}</Num>} />

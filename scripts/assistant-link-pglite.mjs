@@ -8,9 +8,10 @@ import { PGlite } from '@electric-sql/pglite'
 
 export const SCHEMA_URL = new URL('../server/assistant-link/schema.sql', import.meta.url)
 
-export async function localStore() {
+/** @param {{ schema?: string }} [o]  the SQL to start from (default: schema.sql as it is) */
+export async function localStore({ schema } = {}) {
   const db = new PGlite()
-  await db.exec(await readFile(SCHEMA_URL, 'utf8'))
+  await db.exec(schema ?? await readFile(SCHEMA_URL, 'utf8'))
   const rpc = async (name, payload) => {
     if (!/^ml_[a-z_]+$/.test(name)) throw new Error(`not a link function: ${name}`)
     const r = await db.query(`select public.${name}($1::jsonb) as r`, [JSON.stringify(payload ?? {})])

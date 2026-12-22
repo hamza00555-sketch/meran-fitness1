@@ -3,8 +3,11 @@
 -- Meran's log lives on the phone. When Hamza links an assistant
 -- (Settings › الخصوصية › ربط المساعد) the app keeps a one-way copy of
 -- his saved sessions here — date, exercise names, weights and their
--- unit, sets and reps, nothing else — and a linked assistant may READ
--- it. Nothing in this file lets an assistant write.
+-- unit, sets and reps, nothing else — and, since 22 Dec 2026, of his
+-- plan as the app works it out: today and the days ahead, each a
+-- workout or a rest, with the planned exercises, sets and target reps.
+-- A linked assistant may READ both. Nothing in this file lets an
+-- assistant write.
 --
 -- The database is the authority. The web functions that call it hold no
 -- secret: they reach these functions with the project's publishable
@@ -53,6 +56,14 @@ create table if not exists meran_link.sessions (
   primary key (link_id, session_id)
 );
 create index if not exists sessions_by_day on meran_link.sessions (link_id, day, seq);
+
+-- The plan as the phone last worked it out: one row a link, replaced
+-- whole each time. It ends with its link, like everything else.
+create table if not exists meran_link.plans (
+  link_id    text primary key references meran_link.links(id) on delete cascade,
+  data       jsonb not null,               -- the shared plan shape, nothing more
+  updated_at timestamptz not null default now()
+);
 
 create table if not exists meran_link.pairings (
   code_hash  text primary key,
@@ -109,6 +120,7 @@ create table if not exists meran_link.throttle (
 alter table meran_link.owner      enable row level security;
 alter table meran_link.links      enable row level security;
 alter table meran_link.sessions   enable row level security;
+alter table meran_link.plans      enable row level security;
 alter table meran_link.pairings   enable row level security;
 alter table meran_link.clients    enable row level security;
 alter table meran_link.auth_codes enable row level security;
@@ -264,6 +276,7 @@ declare
   v_n     integer;
   v_up    jsonb := coalesce(p->'upsert', '[]'::jsonb);
   v_rm    jsonb := coalesce(p->'remove', '[]'::jsonb);
+  v_plan  jsonb := p->'plan';                -- optional: a phone that sends none leaves the stored one as it is
 begin
   if not meran_link.owns(v_id, p->>'device_key') then
     return jsonb_build_object('ok', false, 'error', 'denied');
@@ -271,6 +284,9 @@ begin
   perform meran_link.touch(v_id);
   if jsonb_typeof(v_up) <> 'array' or jsonb_typeof(v_rm) <> 'array'
      or jsonb_array_length(v_up) > 200 or jsonb_array_length(v_rm) > 500 then
+    return jsonb_build_object('ok', false, 'error', 'bad_request');
+  end if;
+  if v_plan is not null and (jsonb_typeof(v_plan) <> 'object' or length(v_plan::text) > 200000) then
     return jsonb_build_object('ok', false, 'error', 'bad_request');
   end if;
   select since into v_since from meran_link.links where id = v_id;
@@ -312,8 +328,14 @@ begin
   if v_n > 5000 then
     raise exception 'meran_link: too many sessions' using errcode = 'P0001';
   end if;
+  if v_plan is not null then
+    insert into meran_link.plans (link_id, data) values (v_id, v_plan)
+      on conflict (link_id) do update set data = excluded.data, updated_at = now();
+  end if;
   update meran_link.links set last_sync_at = now() where id = v_id;
-  return jsonb_build_object('ok', true, 'count', v_n);
+  -- «plan»: said only when one was kept, so the phone knows not to send it again.
+  return jsonb_build_object('ok', true, 'count', v_n)
+    || case when v_plan is not null then jsonb_build_object('plan', true) else '{}'::jsonb end;
 exception when sqlstate 'P0001' then
   return jsonb_build_object('ok', false, 'error', 'full');
 end $$;
@@ -503,10 +525,13 @@ begin
   return jsonb_build_object('ok', true, 'scope', t.scope, 'expires_in', v_attl);
 end $$;
 
--- The only thing an access token can do: read its own link's sessions.
+-- The only thing an access token can do: read its own link's copy.
 --   mode 'check'   nothing read, just «is this token good»
 --   mode 'latest'  the newest saved session
 --   mode 'since'   sessions on or after p.since, oldest first
+--   mode 'plan'    the plan as the phone last sent it, when it did, and
+--                  the recent days that have a saved session (to say
+--                  whether a planned workout was done)
 create or replace function public.ml_read(p jsonb) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -555,6 +580,18 @@ begin
     if v_more then
       v_rows := (select jsonb_agg(e order by o) from jsonb_array_elements(v_rows) with ordinality as r(e, o) where o <= v_limit);
     end if;
+  elsif v_mode = 'plan' then
+    update meran_link.links set last_read_at = now() where id = t.link_id;
+    return jsonb_build_object(
+      'ok', true, 'scope', t.scope,
+      'plan', (select pl.data from meran_link.plans pl where pl.link_id = t.link_id),
+      'plan_updated_at', (select pl.updated_at from meran_link.plans pl where pl.link_id = t.link_id),
+      'trained', coalesce((
+        select jsonb_agg(x.day order by x.day) from (
+          select distinct s.day from meran_link.sessions s
+          where s.link_id = t.link_id and s.day >= current_date - 45
+        ) x), '[]'::jsonb)
+    );
   else
     return jsonb_build_object('ok', false, 'error', 'bad_request');
   end if;
