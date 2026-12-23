@@ -93,6 +93,8 @@ try {
   const latest = await client.callTool({ name: 'get_latest_workout', arguments: {} })
   ok('get_latest_workout: the session, and it passes the tool\'s own output schema', latest.structuredContent?.workouts?.[0]?.date === '2026-12-21' && latest.structuredContent.workouts[0].exercises[0].sets[0].unit === 'kg', JSON.stringify(latest.structuredContent))
   ok('get_latest_workout: energy, difficulty and notes are there and null', ['energy_before', 'energy_after', 'difficulty', 'notes'].every(k => latest.structuredContent?.workouts?.[0]?.[k] === null))
+  ok('get_latest_workout with no plan yet: today_plan and upcoming_schedule are there, unknown with a note — and the library accepts them',
+    latest.structuredContent?.today_plan?.kind === null && latest.structuredContent.today_plan.plan_status === 'unknown' && !!latest.structuredContent.today_plan.note && latest.structuredContent.upcoming_schedule?.count === 0, JSON.stringify(latest.structuredContent?.today_plan))
 
   // The plan: before the phone has sent one (every field null), and after — both against the tools' own output schemas.
   const unknown = await client.callTool({ name: 'get_today_plan', arguments: {} }).catch(e => ({ thrown: String(e) }))
@@ -113,6 +115,11 @@ try {
   const ahead = await client.callTool({ name: 'get_upcoming_schedule', arguments: { days: 3 } }).catch(e => ({ thrown: String(e) }))
   ok('get_upcoming_schedule: the three days after, a rest and two workouts (one with nothing planned)',
     ahead.isError !== true && ahead.structuredContent?.days.map(d => d.kind).join() === 'rest,workout,workout' && ahead.structuredContent.days[2].workout === null, JSON.stringify(ahead).slice(0, 300))
+  const both = await client.callTool({ name: 'get_latest_workout', arguments: {} }).catch(e => ({ thrown: String(e) }))
+  ok('get_latest_workout: the session and, beside it, today\'s plan and the days ahead — against its own output schema, and as text too',
+    both.isError !== true && both.structuredContent?.workouts?.[0]?.date === '2026-12-21' && JSON.stringify(both.structuredContent.today_plan) === JSON.stringify(todayPlan.structuredContent)
+    && both.structuredContent.upcoming_schedule.days.map(d => d.kind).join() === 'rest,workout,workout' && JSON.stringify(JSON.parse(both.content?.[0]?.text || '{}')) === JSON.stringify(both.structuredContent),
+    JSON.stringify(both).slice(0, 300))
   const tooMany = await client.callTool({ name: 'get_upcoming_schedule', arguments: { days: 60 } }).catch(e => ({ thrown: String(e) }))
   ok('a number of days out of range is an error the model can read', tooMany.isError === true || !!tooMany.thrown, JSON.stringify(tooMany).slice(0, 160))
   const since = await client.callTool({ name: 'list_workouts_since', arguments: { since: '2026-12-01', limit: 10 } })

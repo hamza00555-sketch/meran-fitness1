@@ -291,6 +291,14 @@ if (MODE === 'on') {
     ahead?.count === 7 && ahead.days.every(d => /^\d{4}-\d{2}-\d{2}$/.test(d.date) && ['workout', 'rest'].includes(d.kind)) && ahead.days[0].date > plan.date
     && ahead.days.some(d => d.kind === 'rest') && ahead.days.filter(d => d.kind === 'workout').every(d => d.workout?.exercises.length > 0),
     JSON.stringify(ahead?.days.map(d => [d.date, d.kind, d.workout?.name])))
+  // A client that kept the list of tools it took when it linked (the first two) reads the same plan from the tool it has.
+  const viaLatest = (await tool(tok.access_token, 'get_latest_workout')).out
+  const todayAgain = (await tool(tok.access_token, 'get_today_plan')).out
+  const weekAgain = (await tool(tok.access_token, 'get_upcoming_schedule', { days: 7 })).out
+  ok('plan: get_latest_workout itself carries today\'s plan and the next seven days — the plan tools\' own answers',
+    viaLatest?.count === 0 && JSON.stringify(viaLatest.today_plan) === JSON.stringify(todayAgain) && JSON.stringify(viaLatest.upcoming_schedule) === JSON.stringify(weekAgain)
+    && viaLatest.today_plan.kind === 'workout' && viaLatest.today_plan.workout?.name === planDay.name && viaLatest.upcoming_schedule.count === 7,
+    JSON.stringify(viaLatest).slice(0, 300))
   ok('plan: the next workouts follow the plan\'s order', ahead?.days.filter(d => d.kind === 'workout').slice(0, 2).map(d => d.workout.name).join('|')
     === [2, 3].map(i => PLAN.weeklySchedule[i % PLAN.weeklySchedule.length].name).join('|'))
   const planWire = calls.filter(c => c.path === '/api/assistant/link/sync' && c.body).map(c => JSON.parse(c.body).plan).filter(Boolean)
@@ -344,6 +352,8 @@ if (MODE === 'on') {
   let after = null
   for (let i = 0; i < 16 && !(after?.done === true && after?.plan_status === 'current'); i++) { await settle(page, 400); after = (await tool(tok.access_token, 'get_today_plan')).out }
   ok('plan: once the session is saved, today reads done — same workout', after?.kind === 'workout' && after.done === true && after.workout?.name === planDay.name, JSON.stringify([after?.kind, after?.done, after?.workout?.name]))
+  const latestAfter = (await tool(tok.access_token, 'get_latest_workout')).out
+  ok('plan: and get_latest_workout shows the session with «done» beside it', latestAfter?.count === 1 && latestAfter.today_plan?.done === true && latestAfter.today_plan.workout?.name === planDay.name, JSON.stringify(latestAfter?.today_plan).slice(0, 200))
   ok('plan: the app moved to its next day by itself, as it always does', (await stored(page, 'hf_plan_index')) === PLAN_AT + 1 && JSON.stringify(await stored(page, 'hf_plan')) === JSON.stringify(JSON.parse(planBefore[0])))
   const aheadAfter = (await tool(tok.access_token, 'get_upcoming_schedule', { days: 14 })).out
   ok('plan: and the days ahead still start with the workout after it', aheadAfter?.count === 14 && aheadAfter.days.find(d => d.kind === 'workout')?.workout.name === PLAN.weeklySchedule[(PLAN_AT + 1) % PLAN.weeklySchedule.length].name,

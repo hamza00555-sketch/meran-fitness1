@@ -15,6 +15,13 @@
 // them without being made again. What the app has no record of is
 // answered null, never made up (shape.js NOT_RECORDED, plan.js).
 //
+// 23 Dec: ChatGPT kept the list of tools it took when he linked — the
+// first two — and a refresh and a new sign-in did not bring the plan's
+// two. So get_latest_workout, which that list has, also carries
+// `today_plan` and `upcoming_schedule` (seven days): the very answers of
+// get_today_plan and get_upcoming_schedule, from the same functions, so a
+// client that never learns of the new tools reads the plan all the same.
+//
 // Stateless: every POST is answered on its own with a JSON body. It
 // speaks both eras of the protocol on the one endpoint —
 //   · up to 2025-11-25: `initialize`, then `tools/list` / `tools/call`
@@ -27,7 +34,7 @@
 import { answerWorkout } from './shape.js'
 import { todayPlan, upcomingSchedule, UPCOMING_DEFAULT, UPCOMING_MAX, TIMEZONE, DAY_STARTS_AT } from './plan.js'
 
-export const SERVER_INFO = { name: 'meran-workouts', title: 'مران — سجل التمارين', version: '1.1.0' }
+export const SERVER_INFO = { name: 'meran-workouts', title: 'مران — سجل التمارين', version: '1.2.0' }
 export const MODERN = '2026-07-28'
 export const LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26']
 export const SUPPORTED = [MODERN, ...LEGACY]
@@ -165,6 +172,17 @@ const OUTPUT_SCHEMA = {
   },
   required: ['workouts', 'count'],
 }
+// get_latest_workout's: the same, and the plan beside it (for a client that holds only the first two tools).
+const LATEST_SCHEMA = {
+  type: 'object',
+  properties: {
+    workouts: OUTPUT_SCHEMA.properties.workouts,
+    count: OUTPUT_SCHEMA.properties.count,
+    today_plan: { ...TODAY_SCHEMA, description: 'Today\'s plan, exactly as get_today_plan answers it: workout or rest, which workout, whether it is done, its planned exercises with sets and target reps — or nulls with a note saying why. Read from the plan the phone sent, never worked out from the sessions above.' },
+    upcoming_schedule: { ...UPCOMING_SCHEMA, description: `The next ${UPCOMING_DEFAULT} days after today, exactly as get_upcoming_schedule answers them. Empty with a note when the plan is not known.` },
+  },
+  required: ['workouts', 'count'],
+}
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
 const SECURITY = [{ type: 'oauth2', scopes: [SCOPE] }]
 
@@ -173,9 +191,11 @@ export const TOOLS = [
     name: 'get_latest_workout',
     title: 'آخر حصة في مران',
     description: 'Read the most recent workout session saved in Meran (مران): its date and every exercise with its sets (weight in kg, reps). '
-      + 'Also carries energy_before, energy_after, difficulty and notes, which are null when not recorded. Read-only.',
+      + 'Also carries energy_before, energy_after, difficulty and notes, which are null when not recorded. '
+      + `The same answer also holds today_plan (today in Riyadh: workout or rest, which workout, whether it is done, its planned exercises with sets and target reps) and upcoming_schedule (the next ${UPCOMING_DEFAULT} days), `
+      + 'read from the plan the app sent — when the plan is not known they are null or empty with a note, never guessed. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-    outputSchema: OUTPUT_SCHEMA,
+    outputSchema: LATEST_SCHEMA,
     annotations: { title: 'آخر حصة في مران', ...READ_ONLY },
     securitySchemes: SECURITY,
     _meta: { securitySchemes: SECURITY },
@@ -243,12 +263,20 @@ function toolResult(payload, isError = false) {
   }
 }
 
+/** What the store holds of the plan, for plan.js — or { auth } when the token stopped being good. */
+async function storedPlan(read, now) {
+  let r
+  try { r = await read({ mode: 'plan' }) } catch { r = { ok: false, error: 'unavailable' } }
+  if (!r?.ok && r?.error === 'invalid_token') return { auth: true }
+  // A store that cannot answer for the plan is «not known» and says so — not an error to guess around.
+  if (!r?.ok) return { plan: null, syncedAt: null, sessionDays: [], now, unavailable: true }
+  return { plan: r.plan ?? null, syncedAt: r.plan_updated_at || null, sessionDays: r.trained || [], now }
+}
+
 async function callTool(name, args, read, now) {
   if (name === 'get_today_plan' || name === 'get_upcoming_schedule') {
-    const r = await read({ mode: 'plan' })
-    if (!r.ok && r.error === 'invalid_token') return { auth: true }
-    // A store that cannot answer for the plan is «not known», not an error to guess around.
-    const stored = { plan: r.ok ? r.plan : null, syncedAt: r.ok ? r.plan_updated_at || null : null, sessionDays: r.ok ? r.trained || [] : [], now }
+    const stored = await storedPlan(read, now)
+    if (stored.auth) return { auth: true }
     if (name === 'get_today_plan') return { result: toolResult(todayPlan(stored)) }
     const days = args?.days
     if (days !== undefined && !(Number.isInteger(days) && days >= 1 && days <= UPCOMING_MAX)) {
@@ -260,7 +288,16 @@ async function callTool(name, args, read, now) {
     const r = await read({ mode: 'latest' })
     if (!r.ok) return { auth: true }
     const workouts = (r.workouts || []).map(answerWorkout).filter(Boolean)
-    return { result: toolResult({ workouts, count: workouts.length }) }
+    // The plan beside it, by the plan tools' own functions — for a client
+    // whose list of tools is still the first two. Never read off the
+    // sessions above: with no plan to answer from, it says so.
+    const stored = await storedPlan(read, now)
+    if (stored.auth) return { auth: true }
+    return { result: toolResult({
+      workouts, count: workouts.length,
+      today_plan: todayPlan(stored),
+      upcoming_schedule: upcomingSchedule({ ...stored, days: UPCOMING_DEFAULT }),
+    }) }
   }
   if (name === 'list_workouts_since') {
     const since = typeof args?.since === 'string' ? args.since.trim() : ''

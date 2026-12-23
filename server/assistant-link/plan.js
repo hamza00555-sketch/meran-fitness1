@@ -44,7 +44,8 @@ const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Frida
 const weekday = (iso) => WEEKDAYS[new Date(stamp(iso)).getUTCDay()]
 
 /** Where the stored plan stands on `today`: { status, why?, day? }. */
-export function standing(plan, trained, today) {
+export function standing(plan, trained, today, { unavailable = false } = {}) {
+  if (unavailable) return { status: 'unknown', why: 'unavailable' }
   if (!plan) return { status: 'unknown', why: 'not_synced' }
   if (plan.today === today) return { status: 'current' }
   if (plan.today > today) return { status: 'unknown', why: 'not_covered' }
@@ -61,6 +62,7 @@ export function standing(plan, trained, today) {
 function noteFor(st, plan) {
   if (st.status === 'current') return null
   if (st.status === 'projected') return `Worked out by the app on ${plan.today}; the phone has not sent a newer plan since.`
+  if (st.why === 'unavailable') return 'The plan could not be read from Meran\'s server just now. Try again in a moment. Not guessed here.'
   if (st.why === 'not_synced') return 'Meran on the phone has not sent its plan yet. It is sent the next time the app is opened. Not guessed here.'
   if (st.why === 'off_plan') {
     return `The phone last sent the plan on ${plan.today}, and ${st.day} did not go the way that plan expected, `
@@ -69,11 +71,11 @@ function noteFor(st, plan) {
   return `The plan the phone last sent (${plan.today}) does not cover this day. It is refreshed the next time the app is opened. Not guessed here.`
 }
 
-const read = ({ plan, sessionDays = [], now = Date.now() }) => {
+const read = ({ plan, sessionDays = [], now = Date.now(), unavailable = false }) => {
   const today = appDay(now)
-  const p = cleanPlan(plan)
+  const p = unavailable ? null : cleanPlan(plan)
   const trained = new Set(Array.isArray(sessionDays) ? sessionDays : [])
-  const st = standing(p, trained, today)
+  const st = standing(p, trained, today, { unavailable })
   return { today, p, trained, st }
 }
 const about = (p, st, syncedAt) => ({
@@ -89,9 +91,10 @@ const about = (p, st, syncedAt) => ({
  * @param {string|null} o.syncedAt     when the phone last sent it
  * @param {string[]} o.sessionDays     the days that have a saved session
  * @param {number} [o.now]
+ * @param {boolean} [o.unavailable]    the store could not answer for the plan
  */
-export function todayPlan({ plan, syncedAt = null, sessionDays = [], now = Date.now() }) {
-  const { today, p, trained, st } = read({ plan, sessionDays, now })
+export function todayPlan({ plan, syncedAt = null, sessionDays = [], now = Date.now(), unavailable = false }) {
+  const { today, p, trained, st } = read({ plan, sessionDays, now, unavailable })
   const head = { date: today, weekday: weekday(today), timezone: TIMEZONE, day_starts_at: DAY_STARTS_AT }
   if (st.status === 'unknown') {
     return { ...head, kind: null, done: null, workout: null, ...about(p, st, syncedAt), note: noteFor(st, p) }
@@ -110,8 +113,8 @@ export function todayPlan({ plan, syncedAt = null, sessionDays = [], now = Date.
 }
 
 /** get_upcoming_schedule's answer: the days after today, as the app expects them. */
-export function upcomingSchedule({ plan, syncedAt = null, sessionDays = [], now = Date.now(), days = UPCOMING_DEFAULT }) {
-  const { today, p, st } = read({ plan, sessionDays, now })
+export function upcomingSchedule({ plan, syncedAt = null, sessionDays = [], now = Date.now(), days = UPCOMING_DEFAULT, unavailable = false }) {
+  const { today, p, st } = read({ plan, sessionDays, now, unavailable })
   const n = Number.isInteger(days) ? Math.min(UPCOMING_MAX, Math.max(1, days)) : UPCOMING_DEFAULT
   const head = { from: addDays(today, 1), timezone: TIMEZONE, day_starts_at: DAY_STARTS_AT }
   if (st.status === 'unknown') {

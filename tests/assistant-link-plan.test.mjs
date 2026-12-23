@@ -456,9 +456,132 @@ test('an assistant reads today\'s plan and the days ahead from what the phone se
 
   // The old tools answer as before, with the four more keys.
   const latest = (await t.tool(c.access, 'get_latest_workout')).out
-  assert.deepEqual(latest, { workouts: [{ date: D0, exercises: [{ name: 'Bench Press', sets: [{ weight: 60, unit: 'kg', reps: 8 }] }], energy_before: null, energy_after: null, difficulty: null, notes: null }], count: 1 })
+  assert.deepEqual([latest.workouts, latest.count], [[{ date: D0, exercises: [{ name: 'Bench Press', sets: [{ weight: 60, unit: 'kg', reps: 8 }] }], energy_before: null, energy_after: null, difficulty: null, notes: null }], 1])
   const since = (await t.tool(c.access, 'list_workouts_since', { since: '2026-12-01' })).out
   assert.deepEqual(Object.keys(since), ['workouts', 'count', 'has_more'])
+  await t.store.close()
+})
+
+// 23 Dec: «أدوات الدوت المسجلة ما زالت فقط get_latest_workout وlist_workouts_since … أضف في نتيجة get_latest_workout
+// نفسها حقلي today_plan وupcoming_schedule (7 أيام) باستخدام نفس منطق الأدوات الجديدة فعلياً، لا استنتاج من سجل الحصص.
+// حافظ على الحقول القديمة كما هي … تأكد من وجود البيانات في content.text وstructuredContent … لا تخترع يوم تمرين عند
+// غياب أو تقادم الخطة.»
+test('a client that still holds only the two tools it linked with reads today\'s plan and the next seven days from get_latest_workout itself', async () => {
+  const clock = { t: at(`${D0}T10:00:00`) }
+  const t = await rig({ clock })
+  const ph = t.phone()
+  await ph.post('start', { since: null })
+  await ph.post('sync', { upsert: [item(1, '2026-12-21', [{ weight: 95, reps: 12 }], 'Leg Press')] })
+  const c = await t.connect((await ph.post('pair')).json.code)
+  // This client never asks for the list of tools again: it calls the one it has.
+  const latest = async () => {
+    const r = await t.mcp(c.access, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'get_latest_workout', arguments: {} } })
+    assert.equal(r.status, 200)
+    const result = r.json.result
+    assert.equal(result.isError, false)
+    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent, 'the text a client reads and the structured answer are the same answer')
+    return result.structuredContent
+  }
+  const workout = { date: '2026-12-21', exercises: [{ name: 'Leg Press', sets: [{ weight: 95, unit: 'kg', reps: 12 }] }], energy_before: null, energy_after: null, difficulty: null, notes: null }
+
+  // No plan from the phone yet: the session is answered as ever, and the plan says it is not known — and why.
+  const before = await latest()
+  assert.deepEqual(Object.keys(before), ['workouts', 'count', 'today_plan', 'upcoming_schedule'], 'what it had, first and unchanged; then the plan')
+  assert.deepEqual([before.workouts, before.count], [[workout], 1])
+  assert.deepEqual([before.today_plan.date, before.today_plan.kind, before.today_plan.done, before.today_plan.workout, before.today_plan.plan_status, before.today_plan.plan_synced_at],
+    [D0, null, null, null, 'unknown', null])
+  assert.match(before.today_plan.note, /has not sent its plan yet/)
+  assert.deepEqual([before.upcoming_schedule.days, before.upcoming_schedule.count, before.upcoming_schedule.plan_status], [[], 0, 'unknown'])
+
+  // The phone sends its plan: the same call now carries it — the very answers of the two plan tools.
+  await ph.post('sync', { plan: snap() })
+  const now = await latest()
+  assert.deepEqual([now.workouts, now.count], [[workout], 1], 'the session part did not change')
+  assert.deepEqual(now.today_plan, (await t.tool(c.access, 'get_today_plan')).out, 'today_plan is get_today_plan\'s answer, key for key')
+  assert.deepEqual(now.upcoming_schedule, (await t.tool(c.access, 'get_upcoming_schedule', { days: 7 })).out, 'upcoming_schedule is get_upcoming_schedule\'s, seven days')
+  const tp = now.today_plan
+  assert.deepEqual([tp.date, tp.weekday, tp.timezone, tp.day_starts_at, tp.kind, tp.done, tp.plan_status], [D0, 'Tuesday', 'Asia/Riyadh', '03:00', 'workout', false, 'current'])
+  assert.deepEqual([tp.workout.name, tp.workout.name_ar, tp.workout.muscles], ['Push A', 'دفع A', ['Chest', 'Shoulders', 'Triceps', 'Core']])
+  assert.deepEqual(tp.workout.exercises.map(x => [x.name, x.sets, x.reps_min, x.reps_max, x.reps_unit]),
+    [['Bench Press', 4, 12, 15, undefined], ['Machine Shoulder Press', 3, 8, 10, undefined], ['Triceps Pushdown', 3, 12, 15, undefined], ['Plank', 2, 30, 45, 'seconds']])
+  assert.ok(Date.parse(tp.plan_synced_at) > 0, 'and when the phone last sent the plan')
+  assert.equal(now.upcoming_schedule.count, 7)
+  assert.deepEqual(now.upcoming_schedule.days.map(d => `${d.date.slice(5)} ${d.kind === 'rest' ? 'rest' : d.workout.name}`),
+    ['12-23 Pull A', '12-24 Legs', '12-25 rest', '12-26 Push A', '12-27 Pull A', '12-28 rest', '12-29 Legs'])
+  // The plan is the plan — not read off the sessions: the latest session is a leg day two days back, and today is still Push.
+  assert.equal(now.workouts[0].exercises[0].name, 'Leg Press')
+  assert.equal(tp.workout.name, 'Push A')
+
+  // He trains today: the same call shows the new session and «done».
+  await ph.post('sync', { upsert: [item(2, D0)] })
+  const done = await latest()
+  assert.deepEqual([done.workouts[0].date, done.today_plan.kind, done.today_plan.done, done.today_plan.workout.name], [D0, 'workout', true, 'Push A'])
+
+  // 03:00 in Riyadh turns the day; before it, half past two is still the 22nd.
+  clock.t = at('2026-12-23T02:30:00')
+  assert.equal((await latest()).today_plan.date, D0)
+  clock.t = at('2026-12-23T03:05:00')
+  const next = (await latest()).today_plan
+  assert.deepEqual([next.date, next.kind, next.done, next.workout.name, next.plan_status], ['2026-12-23', 'workout', false, 'Pull A', 'projected'])
+  assert.match(next.note, /Worked out by the app on 2026-12-22/)
+
+  // A plan gone stale — a planned workout since was not done: no workout day is made up, though sessions are right there.
+  clock.t = at('2026-12-24T12:00:00')
+  const stale = await latest()
+  assert.equal(stale.count, 1, 'the sessions are still answered')
+  assert.deepEqual([stale.today_plan.date, stale.today_plan.kind, stale.today_plan.done, stale.today_plan.workout, stale.today_plan.plan_status], ['2026-12-24', null, null, null, 'unknown'])
+  assert.match(stale.today_plan.note, /2026-12-23 did not go the way that plan expected/)
+  assert.ok(stale.today_plan.plan_synced_at, 'and it says how old the plan it holds is')
+  assert.deepEqual([stale.upcoming_schedule.days, stale.upcoming_schedule.plan_status], [[], 'unknown'])
+
+  // The 2026-07-28 era answers the same.
+  const meta = { 'io.modelcontextprotocol/protocolVersion': MODERN }
+  const modern = await t.mcp(c.access, { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'get_latest_workout', arguments: {}, _meta: meta } },
+    { 'mcp-protocol-version': MODERN, 'mcp-method': 'tools/call', 'mcp-name': 'get_latest_workout' })
+  assert.equal(modern.json.result.resultType, 'complete')
+  assert.equal(modern.json.result.structuredContent.today_plan.plan_status, 'unknown')
+  assert.deepEqual(JSON.parse(modern.json.result.content[0].text), modern.json.result.structuredContent)
+
+  // list_workouts_since is as it was; the tools are still four, read-only, one scope; and nothing here writes.
+  assert.deepEqual(Object.keys((await t.tool(c.access, 'list_workouts_since', { since: '2026-12-01' })).out), ['workouts', 'count', 'has_more'])
+  assert.deepEqual(TOOLS.map(x => x.name), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule'])
+  assert.deepEqual(TOOLS[0].inputSchema, { type: 'object', properties: {}, additionalProperties: false })
+  assert.deepEqual(TOOLS[0].outputSchema.required, ['workouts', 'count'], 'a client holding the old schema is still satisfied')
+  assert.deepEqual(Object.keys(TOOLS[0].outputSchema.properties), ['workouts', 'count', 'today_plan', 'upcoming_schedule'])
+  const rows = (await t.store.db.query('select (select count(*)::int from meran_link.sessions) as sessions, (select count(*)::int from meran_link.plans) as plans')).rows[0]
+  assert.deepEqual(rows, { sessions: 2, plans: 1 }, 'reading changed nothing that is stored')
+
+  // With no session at all, the plan is still read.
+  const fresh = t.phone()
+  await fresh.post('start', { since: null })
+  await fresh.post('sync', { plan: snap({ today: '2026-12-24' }) })
+  const f = await t.connect((await fresh.post('pair')).json.code)
+  const empty = (await t.tool(f.access, 'get_latest_workout')).out
+  assert.deepEqual([empty.workouts, empty.count, empty.today_plan.kind, empty.today_plan.workout.name, empty.upcoming_schedule.count], [[], 0, 'workout', 'Push A', 7])
+  // …and one link's plan is never another's.
+  assert.equal((await t.tool(c.access, 'get_latest_workout')).out.today_plan.plan_status, 'unknown')
+
+  // A dead token gets nothing of either part.
+  await ph.post('revoke')
+  assert.equal((await t.tool(c.access, 'get_latest_workout')).status, 401)
+  await t.store.close()
+})
+
+test('when the store cannot answer for the plan, get_latest_workout still answers the session — and says the plan could not be read', async () => {
+  // The store as it was on 21 Dec knows no plans: asking it for one fails. The sessions must not fail with it.
+  const old = await readFile(new URL('./fixtures/assistant-link-schema-3.17.sql', import.meta.url), 'utf8')
+  const t = await rig({ schema: old, clock: { t: at(`${D0}T10:00:00`) } })
+  const ph = t.phone()
+  await ph.post('start', { since: null })
+  await ph.post('sync', { upsert: [item(1, D0)] })
+  const c = await t.connect((await ph.post('pair')).json.code)
+  const r = await t.tool(c.access, 'get_latest_workout')
+  assert.equal(r.status, 200)
+  assert.deepEqual([r.out.count, r.out.workouts[0].date], [1, D0])
+  assert.deepEqual([r.out.today_plan.kind, r.out.today_plan.done, r.out.today_plan.workout, r.out.today_plan.plan_status, r.out.today_plan.has_plan], [null, null, null, 'unknown', null])
+  assert.match(r.out.today_plan.note, /could not be read/)
+  assert.deepEqual(r.out.upcoming_schedule.days, [])
+  assert.match((await t.tool(c.access, 'get_today_plan')).out.note, /could not be read/)
   await t.store.close()
 })
 
