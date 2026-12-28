@@ -8,7 +8,7 @@
 //   the phone (same origin, holds the link's device key)
 //     POST link/start    begin a link (the first phone to do so owns the server)
 //     POST link/pair     a one-time pairing code to type on the consent page
-//     POST link/sync     the saved sessions and the plan, one way: phone → here
+//     POST link/sync     the saved sessions, the plan and a started session, one way: phone → here
 //     POST link/status   what is stored, who is linked, last read
 //     POST link/revoke   end it: the copy and every grant go
 //
@@ -29,7 +29,7 @@
 // path for it.
 
 import { randomBytes, randomInt } from 'node:crypto'
-import { cleanWorkout, cleanPlan } from './shape.js'
+import { cleanWorkout, cleanPlan, cleanActive } from './shape.js'
 import { handleMcp, SCOPE } from './mcp.js'
 import { consentPage, errorPage } from './authorize-page.js'
 
@@ -166,8 +166,13 @@ export function createLinkServer({ origin, rpc, extraRedirects = [], now = () =>
       // the phone offers it again.
       const cleaned = body.plan == null ? null : cleanPlan(body.plan)
       const plan = cleaned && JSON.stringify(cleaned).length <= PLAN_MAX_BYTES ? cleaned : null
-      const r = await rpc('ml_sync', { link_id: id, device_key: key, upsert, remove, ...(plan ? { plan } : null) })
-      return r.ok ? json(200, { ok: true, count: r.count, ...(plan && r.plan === true ? { plan: true } : null) }) : fail(r)
+      // «بدأ التمرين»: a session that started, or ended — the same way: the
+      // shared shape only, and `active: true` only when the store kept it.
+      const active = body.active == null ? null : cleanActive(body.active)
+      const r = await rpc('ml_sync', { link_id: id, device_key: key, upsert, remove, ...(plan ? { plan } : null), ...(active ? { active } : null) })
+      return r.ok
+        ? json(200, { ok: true, count: r.count, ...(plan && r.plan === true ? { plan: true } : null), ...(active && r.active === true ? { active: true } : null) })
+        : fail(r)
     }
     if (route === 'link/status') {
       const r = await rpc('ml_status', { link_id: id, device_key: key })

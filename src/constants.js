@@ -18,9 +18,16 @@ import { setCounts, setVolume } from './sets.js'
 //
 // tone: '' (ink) · 'streak' · 'rest' · 'raise' — the colour that already
 // means that thing in the app, nothing else.
-export const APP_VERSION = '3.17'
+export const APP_VERSION = '3.18'
 
 export const WHATS_NEW = [
+  {
+    version: '3.18', date: '2026-12-28',
+    items: [
+      { icon: 'Lightning', title: 'مساعدك يعرف إنك بدأت', line: 'لو رابط مساعدك: لما تضغط «ابدأ التمرين» يوصله إنك بدأت وتمارين الحصة، ولما تخلص.' },
+      { icon: 'ShieldCheck', title: 'نفس الربط، وقراءة بس', line: 'ما يحتاج تربط من جديد، والتمرين يبدأ عادي حتى بدون نت.' },
+    ],
+  },
   {
     version: '3.17', date: '2026-12-21',
     items: [

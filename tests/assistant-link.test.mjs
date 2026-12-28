@@ -228,9 +228,9 @@ test('the whole link: phone starts it, the assistant signs in with the code type
   assert.equal(c.tok.json.token_type, 'Bearer')
   assert.equal(c.tok.json.scope, SCOPE)
 
-  // The tools: the two he linked with, then the plan's two — all read-only.
+  // The tools: the two he linked with, then the plan's two and the running session's — all read-only.
   const list = await t.mcp(c.access, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
-  assert.deepEqual(list.json.result.tools.map(x => x.name), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule'])
+  assert.deepEqual(list.json.result.tools.map(x => x.name), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule', 'get_active_workout'])
   for (const x of list.json.result.tools) {
     assert.equal(x.annotations.readOnlyHint, true)
     assert.equal(x.annotations.destructiveHint, false)
@@ -286,7 +286,7 @@ test('the assistant\'s token reads and does nothing else', async () => {
   const c = await t.connect((await ph.post('pair')).json.code)
 
   // No tool writes.
-  assert.equal(TOOLS.length, 4)
+  assert.equal(TOOLS.length, 5)
   for (const x of TOOLS) assert.match(x.name, /^(get|list)_/, `${x.name} reads`)
   for (const name of ['delete_workout', 'update_workout', 'add_workout', 'log_set']) {
     const r = await t.tool(c.access, name, { id: '1' })

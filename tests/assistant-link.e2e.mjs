@@ -23,6 +23,10 @@
 //        · today's plan and the days ahead reach it too (22 Dec 2026):
 //          the day Home shows, its planned exercises, sets and reps, and
 //          «done» once the session is saved — with his plan untouched
+//        · «ابدأ التمرين» (28 Dec 2026): the press on Home reaches the
+//          assistant as a running session — once — and its end after it;
+//          with no network the workout starts all the same and the start
+//          is said when the network is back
 //        · «إلغاء الربط» stops the reading at once
 //        · saving a workout is what it always was
 //   off  · a build without the switch has no «الخصوصية» row and makes no
@@ -32,7 +36,7 @@ import { chromium, devices } from '/opt/node22/lib/node_modules/playwright/index
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { APP_VERSION, ACHIEVEMENTS, BUILT_IN_PLANS } from '../src/constants.js'
-import { SHARED_KEYS, PLAN_KEYS, NOT_RECORDED } from '../server/assistant-link/shape.js'
+import { SHARED_KEYS, PLAN_KEYS, NOT_RECORDED, ACTIVE_KEYS } from '../server/assistant-link/shape.js'
 import { startDevServer } from '../scripts/assistant-link-dev.mjs'
 
 const MODE = process.env.ASSISTANT_LINK === 'off' ? 'off' : 'on'
@@ -164,8 +168,8 @@ if (MODE === 'on') {
 
   // ── not linked: what would be read, and a confirm before anything ──
   const before = await page.locator('.st').innerText()
-  ok('page: says what is read — date, names, weights, sets and reps, and his plan',
-    ['تاريخ الحصة', 'أسماء التمارين', 'الأوزان ووحداتها', 'الجولات والعدّات', 'خطتك', 'تمرين اليوم أو راحة'].every(t => before.includes(t)), before)
+  ok('page: says what is read — date, names, weights, sets and reps, his plan, and that he started a workout',
+    ['تاريخ الحصة', 'أسماء التمارين', 'الأوزان ووحداتها', 'الجولات والعدّات', 'خطتك', 'تمرين اليوم أو راحة', 'بداية تمرينك', 'إنك بدأت ومتى'].every(t => before.includes(t)), before)
   ok('page: says it is read-only', /قراءة بس/.test(before) && /ما يعدّل ولا يحذف/.test(before))
   ok('page: «الحصص الجديدة بس» is the choice it opens with',
     await page.locator('[role="radio"][aria-checked="true"]').innerText().then(t => /الحصص الجديدة بس/.test(t)))
@@ -174,7 +178,7 @@ if (MODE === 'on') {
 
   await page.getByTestId('al-start').click(); await settle(page, 500)
   ok('confirm: a sheet asks «تبدأ الربط؟» first, and names the plan with the sessions',
-    await page.locator('.k-sheet').last().innerText().then(t => /تبدأ الربط؟/.test(t) && /خطتك/.test(t)))
+    await page.locator('.k-sheet').last().innerText().then(t => /تبدأ الربط؟/.test(t) && /خطتك/.test(t) && /بدأت تمرينك/.test(t)))
   ok('confirm: nothing has been sent yet', calls.every(c => c.path === '/api/assistant/health'), JSON.stringify(calls))
   await page.screenshot({ path: `${OUT}/3-confirm.png` })
   // «رجوع» leaves everything as it was.
@@ -231,7 +235,7 @@ if (MODE === 'on') {
   await consent.goto(authUrl.toString(), { waitUntil: 'domcontentloaded' })
   const asked = await consent.locator('main').innerText()
   ok('consent: Meran\'s own page, in Arabic, names the assistant, says read-only, and lists the plan too',
-    /الدوت \(بديل للاختبار\)/.test(asked) && /قراءة فقط/.test(asked) && /خطتك: تمرين اليوم أو راحة/.test(asked) && await consent.evaluate(() => document.documentElement.dir === 'rtl' && document.documentElement.lang === 'ar'), asked)
+    /الدوت \(بديل للاختبار\)/.test(asked) && /قراءة فقط/.test(asked) && /خطتك: تمرين اليوم أو راحة/.test(asked) && /بداية تمرينك: إنك بدأت ومتى/.test(asked) && await consent.evaluate(() => document.documentElement.dir === 'rtl' && document.documentElement.lang === 'ar'), asked)
   ok('consent: no token or key in its address', !/access_token|device_key|pair/.test(consent.url()))
   await consent.screenshot({ path: `${OUT}/5-consent.png` })
 
@@ -259,8 +263,8 @@ if (MODE === 'on') {
   ok('assistant: signed in', !!tok.access_token && tok.token_type === 'Bearer' && tok.scope === 'workouts.read', JSON.stringify(Object.keys(tok)))
 
   const list = await (await rpc(tok.access_token, { jsonrpc: '2.0', id: 2, method: 'tools/list' })).json()
-  ok('assistant: four tools, all read-only',
-    list.result.tools.map(t => t.name).join() === 'get_latest_workout,list_workouts_since,get_today_plan,get_upcoming_schedule' && list.result.tools.every(t => t.annotations.readOnlyHint === true))
+  ok('assistant: five tools, all read-only',
+    list.result.tools.map(t => t.name).join() === 'get_latest_workout,list_workouts_since,get_today_plan,get_upcoming_schedule,get_active_workout' && list.result.tools.every(t => t.annotations.readOnlyHint === true))
   const empty = await tool(tok.access_token, 'get_latest_workout')
   ok('assistant: nothing to read yet — the old session was not shared', empty.status === 200 && empty.out.count === 0, JSON.stringify(empty.out))
 
@@ -316,6 +320,68 @@ if (MODE === 'on') {
   ok('plan: reading it changed nothing he stored — plan, place in it, rest settings, swaps',
     JSON.stringify(await page.evaluate(() => [localStorage.getItem('hf_plan'), localStorage.getItem('hf_plan_index'), localStorage.getItem('hf_recovery'), localStorage.getItem('hf_exercise_subs')])) === JSON.stringify(planBefore))
 
+  // ── «ابدأ التمرين»: the assistant can see that he has started ──
+  const activeSent = () => calls.filter(c => c.path === '/api/assistant/link/sync' && c.body).map(c => JSON.parse(c.body).active).filter(Boolean)
+  const seeActive = async (want) => {
+    let a = null
+    for (let i = 0; i < 28 && !want(a); i++) { await settle(page, 250); a = (await tool(tok.access_token, 'get_active_workout')).out }
+    return a
+  }
+  const idle = (await tool(tok.access_token, 'get_active_workout')).out
+  ok('start: before he starts, nothing is reported as running', idle?.status === 'none' && idle.in_progress === null && activeSent().length === 0, JSON.stringify(idle))
+  await page.getByRole('button', { name: 'ابدأ التمرين' }).first().click()
+  await page.locator('[data-testid="session"]').waitFor({ timeout: 10000 })
+  const running = await stored(page, 'hf_active')
+  ok('start: the press opens the session, as it always did', !!running?.id && running.planDayName === planDay.name && running.exercises.length === planDay.exercises.length)
+  const act = await seeActive(a => a?.status === 'active')
+  ok('start: the assistant sees a session running — by itself, within seconds', act?.status === 'active' && act.in_progress === true && act.session_id === String(running.id), JSON.stringify(act).slice(0, 300))
+  ok('start: when it started, by Riyadh\'s clock and Meran\'s day', /\+03:00$/.test(act?.started_at || '') && Math.abs(Date.parse(act.started_at) - running.id) < 5000 && act.date === riyadhToday && act.timezone === 'Asia/Riyadh' && act.minutes_since_start === 0,
+    JSON.stringify([act?.started_at, act?.date, act?.minutes_since_start]))
+  ok('start: the session\'s workout — today\'s plan day, its exercises, sets and target reps',
+    act?.workout?.name === planDay.name && act.workout.exercises.map(e => e.name).join() === planDay.exercises.map(e => e.name).join()
+    && act.workout.exercises.map(e => e.sets).join() === planDay.exercises.map(e => e.sets || 3).join() && act.workout.exercises.every(e => e.reps_min === 12 && e.reps_max === 15),
+    JSON.stringify(act?.workout).slice(0, 300))
+  const viaOld = (await tool(tok.access_token, 'get_latest_workout')).out
+  ok('start: the same inside get_latest_workout, for a client that only has the tools it linked with',
+    viaOld?.active_workout?.status === 'active' && viaOld.active_workout.session_id === act.session_id && JSON.stringify(viaOld.active_workout.workout) === JSON.stringify(act.workout) && viaOld.count === 0,
+    JSON.stringify(viaOld?.active_workout).slice(0, 200))
+  const startWire = activeSent()
+  const strayActive = []
+  for (const a of startWire) {
+    for (const k of Object.keys(a)) if (!ACTIVE_KEYS.active.includes(k)) strayActive.push(k)
+    for (const k of Object.keys(a.workout || {})) if (!ACTIVE_KEYS.workout.includes(k)) strayActive.push(k)
+    for (const e of a.workout?.exercises || []) for (const k of Object.keys(e)) if (!ACTIVE_KEYS.exercise.includes(k)) strayActive.push(k)
+  }
+  ok('start: said once, and what left the phone is the start and its exercises — no weights, no name, nothing else',
+    startWire.length === 1 && strayActive.length === 0 && !/"weight"|deload|حمزة|"82"|planId|restSeconds/.test(JSON.stringify(startWire)), `${startWire.length} · ${strayActive.join()}`)
+  ok('start: his running session on the phone is as the app made it', JSON.stringify(await stored(page, 'hf_active')) === JSON.stringify(running))
+  // The app reopened mid-session says nothing more.
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.locator('[data-testid="session"]').waitFor({ timeout: 10000 })
+  await settle(page, 2500)
+  ok('start: reopening the app mid-session does not say it again', activeSent().length === 1 && (await tool(tok.access_token, 'get_active_workout')).out.session_id === String(running.id), String(activeSent().length))
+  // He drops it («إلغاء التمرين»): the assistant sees it ended with nothing saved.
+  await page.getByRole('button', { name: 'خيارات التمرين' }).click(); await settle(page, 500)
+  await page.locator('.k-sheet').last().getByRole('button', { name: /إلغاء التمرين/ }).click(); await settle(page, 600)
+  await page.locator('.k-sheet').last().getByRole('button', { name: 'احذف الجلسة' }).click()
+  const dropped = await seeActive(a => a?.status === 'cancelled')
+  ok('cancel: a session dropped reads as ended, nothing saved', dropped?.status === 'cancelled' && dropped.in_progress === false && dropped.session_id === String(running.id) && /\+03:00$/.test(dropped.ended_at || '') && dropped.workout === null
+    && (await stored(page, 'hf_sessions')).length === 1 && (await stored(page, 'hf_active')) === null, JSON.stringify(dropped).slice(0, 200))
+  ok('cancel: said once', activeSent().map(a => a.status).join() === 'active,cancelled', activeSent().map(a => a.status).join())
+  ok('cancel: a session he backed out of is not a workout he finished', dropped?.last_finished === null && (await tool(tok.access_token, 'get_latest_workout')).out.active_workout.last_finished === null, JSON.stringify(dropped?.last_finished))
+
+  // No network: the workout starts all the same, and the start is said when the network is back.
+  await ctx.setOffline(true)
+  await page.getByRole('button', { name: 'ابدأ التمرين' }).first().click()
+  await page.locator('[data-testid="session"]').waitFor({ timeout: 10000 })
+  const offline = await stored(page, 'hf_active')
+  await settle(page, 1800)
+  ok('offline: with no network the workout starts as usual', !!offline?.id && offline.id !== running.id && offline.exercises.length === planDay.exercises.length && errors.length === 0, errors.join('; '))
+  ok('offline: and the server has heard nothing of it', (await tool(tok.access_token, 'get_active_workout')).out.status === 'cancelled')
+  await ctx.setOffline(false)
+  const back = await seeActive(a => a?.status === 'active')
+  ok('offline: back online, the start is said by itself', back?.status === 'active' && back.session_id === String(offline.id) && back.workout?.name === planDay.name, JSON.stringify(back).slice(0, 200))
+
   // ── a workout saved in Meran reaches it with no step by hand ──
   const syncsBefore = calls.filter(c => c.path === '/api/assistant/link/sync').length
   await saveWorkout(page)
@@ -358,6 +424,15 @@ if (MODE === 'on') {
   const aheadAfter = (await tool(tok.access_token, 'get_upcoming_schedule', { days: 14 })).out
   ok('plan: and the days ahead still start with the workout after it', aheadAfter?.count === 14 && aheadAfter.days.find(d => d.kind === 'workout')?.workout.name === PLAN.weeklySchedule[(PLAN_AT + 1) % PLAN.weeklySchedule.length].name,
     JSON.stringify(aheadAfter?.days.slice(0, 4).map(d => [d.kind, d.workout?.name])))
+  // …and the running session reads as finished, by the same id the saved session has.
+  const ended = await seeActive(a => a?.status === 'finished')
+  ok('finish: once saved, the session reads as ended — finished, not running',
+    ended?.status === 'finished' && ended.in_progress === false && ended.session_id === String(sessions[0].id) && Date.parse(ended.ended_at) >= Date.parse(ended.started_at)
+    && (await tool(tok.access_token, 'get_latest_workout')).out.active_workout.status === 'finished', JSON.stringify(ended).slice(0, 200))
+  ok('finish: «احفظ وأنهِ» — and only that — names it as the workout he finished, in the tool the assistant already has',
+    ended?.last_finished?.session_id === String(sessions[0].id) && /\+03:00$/.test(ended.last_finished.ended_at || '') && ended.last_finished.date === riyadhToday
+    && (await tool(tok.access_token, 'get_latest_workout')).out.active_workout.last_finished?.session_id === String(sessions[0].id), JSON.stringify(ended?.last_finished))
+  ok('finish: its start and its end were each said once', activeSent().filter(a => a.id === String(sessions[0].id)).map(a => a.status).join() === 'active,finished', activeSent().map(a => `${a.id}:${a.status}`).join(' '))
   const since = await tool(tok.access_token, 'list_workouts_since', { since: '2000-01-01' })
   ok('fetch: «since» a date returns the same one session — the old one is not there', since.out.count === 1 && since.out.workouts[0].date === link.since, JSON.stringify(since.out.workouts.map(w => w.date)))
   const today = await tool(tok.access_token, 'list_workouts_since', { since: link.since })

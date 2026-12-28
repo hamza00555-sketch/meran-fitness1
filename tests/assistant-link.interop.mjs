@@ -89,7 +89,7 @@ try {
   const info = client.getServerVersion?.()
   ok('the server introduces itself', info?.name === 'meran-workouts', JSON.stringify(info))
   const tools = await client.listTools()
-  ok('tools/list: the four read-only tools, schemas accepted by the library', tools.tools.map(t => t.name).join() === 'get_latest_workout,list_workouts_since,get_today_plan,get_upcoming_schedule' && tools.tools.every(t => t.annotations?.readOnlyHint === true))
+  ok('tools/list: the five read-only tools, schemas accepted by the library', tools.tools.map(t => t.name).join() === 'get_latest_workout,list_workouts_since,get_today_plan,get_upcoming_schedule,get_active_workout' && tools.tools.every(t => t.annotations?.readOnlyHint === true))
   const latest = await client.callTool({ name: 'get_latest_workout', arguments: {} })
   ok('get_latest_workout: the session, and it passes the tool\'s own output schema', latest.structuredContent?.workouts?.[0]?.date === '2026-12-21' && latest.structuredContent.workouts[0].exercises[0].sets[0].unit === 'kg', JSON.stringify(latest.structuredContent))
   ok('get_latest_workout: energy, difficulty and notes are there and null', ['energy_before', 'energy_after', 'difficulty', 'notes'].every(k => latest.structuredContent?.workouts?.[0]?.[k] === null))
@@ -120,6 +120,27 @@ try {
     both.isError !== true && both.structuredContent?.workouts?.[0]?.date === '2026-12-21' && JSON.stringify(both.structuredContent.today_plan) === JSON.stringify(todayPlan.structuredContent)
     && both.structuredContent.upcoming_schedule.days.map(d => d.kind).join() === 'rest,workout,workout' && JSON.stringify(JSON.parse(both.content?.[0]?.text || '{}')) === JSON.stringify(both.structuredContent),
     JSON.stringify(both).slice(0, 300))
+  // «ابدأ التمرين»: nothing reported, a start, an end — each against the tool's own output schema.
+  const idle = await client.callTool({ name: 'get_active_workout', arguments: {} }).catch(e => ({ thrown: String(e) }))
+  ok('get_active_workout with nothing reported: «none», nulls and a note — and the library accepts it', idle.isError !== true && idle.structuredContent?.status === 'none' && idle.structuredContent.in_progress === null && idle.structuredContent.workout === null && !!idle.structuredContent.note, JSON.stringify(idle).slice(0, 300))
+  const startedAt = new Date(Date.now() - 4 * 60000).toISOString()
+  const started = await post('link/sync', { ...phone, active: { v: 1, id: 'sess-1', started_at: startedAt, status: 'active', workout: workout('Pull A') } })
+  ok('the phone says a session started', started.status === 200 && started.active === true, JSON.stringify(started))
+  const running = await client.callTool({ name: 'get_active_workout', arguments: {} }).catch(e => ({ thrown: String(e) }))
+  ok('get_active_workout: running, with its start in Riyadh\'s time and its exercises — against its own output schema',
+    running.isError !== true && running.structuredContent?.status === 'active' && running.structuredContent.in_progress === true && running.structuredContent.session_id === 'sess-1'
+    && /\+03:00$/.test(running.structuredContent.started_at) && running.structuredContent.minutes_since_start === 4 && running.structuredContent.workout.exercises.length === 2, JSON.stringify(running).slice(0, 300))
+  const withIt = await client.callTool({ name: 'get_latest_workout', arguments: {} }).catch(e => ({ thrown: String(e) }))
+  ok('get_latest_workout: active_workout beside the session and the plan — the same answer, and its schema holds',
+    withIt.isError !== true && withIt.structuredContent?.active_workout?.status === 'active' && JSON.stringify(withIt.structuredContent.active_workout.workout) === JSON.stringify(running.structuredContent.workout)
+    && withIt.structuredContent.workouts?.[0]?.date === '2026-12-21' && withIt.structuredContent.today_plan?.kind === 'workout', JSON.stringify(withIt).slice(0, 300))
+  await post('link/sync', { ...phone, active: { v: 1, id: 'sess-1', started_at: startedAt, status: 'finished', ended_at: new Date().toISOString() } })
+  const ended = await client.callTool({ name: 'get_active_workout', arguments: {} }).catch(e => ({ thrown: String(e) }))
+  ok('get_active_workout: finished — not running, with when it ended and no workout', ended.isError !== true && ended.structuredContent?.status === 'finished' && ended.structuredContent.in_progress === false && ended.structuredContent.workout === null && /\+03:00$/.test(ended.structuredContent.ended_at), JSON.stringify(ended).slice(0, 300))
+  ok('last_finished: null before, the saved session after — and still it after a session he drops', idle.structuredContent?.last_finished === null && running.structuredContent?.last_finished === null && ended.structuredContent?.last_finished?.session_id === 'sess-1', JSON.stringify(ended.structuredContent?.last_finished))
+  await post('link/sync', { ...phone, active: { v: 1, id: 'sess-2', started_at: new Date().toISOString(), status: 'cancelled', ended_at: new Date().toISOString() } })
+  const droppedAfter = await client.callTool({ name: 'get_latest_workout', arguments: {} }).catch(e => ({ thrown: String(e) }))
+  ok('a dropped session after it: cancelled, and last_finished unchanged — against the schema', droppedAfter.isError !== true && droppedAfter.structuredContent?.active_workout?.status === 'cancelled' && droppedAfter.structuredContent.active_workout.last_finished?.session_id === 'sess-1', JSON.stringify(droppedAfter.structuredContent?.active_workout).slice(0, 300))
   const tooMany = await client.callTool({ name: 'get_upcoming_schedule', arguments: { days: 60 } }).catch(e => ({ thrown: String(e) }))
   ok('a number of days out of range is an error the model can read', tooMany.isError === true || !!tooMany.thrown, JSON.stringify(tooMany).slice(0, 160))
   const since = await client.callTool({ name: 'list_workouts_since', arguments: { since: '2026-12-01', limit: 10 } })

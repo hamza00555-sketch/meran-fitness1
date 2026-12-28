@@ -5,8 +5,10 @@
 -- his saved sessions here — date, exercise names, weights and their
 -- unit, sets and reps, nothing else — and, since 22 Dec 2026, of his
 -- plan as the app works it out: today and the days ahead, each a
--- workout or a rest, with the planned exercises, sets and target reps.
--- A linked assistant may READ both. Nothing in this file lets an
+-- workout or a rest, with the planned exercises, sets and target reps;
+-- and, since 28 Dec 2026, of the session he has just started (that it
+-- started, when, and what it holds — then that it ended).
+-- A linked assistant may READ these. Nothing in this file lets an
 -- assistant write.
 --
 -- The database is the authority. The web functions that call it hold no
@@ -65,6 +67,20 @@ create table if not exists meran_link.plans (
   updated_at timestamptz not null default now()
 );
 
+-- The session he has running, as the phone last reported it: one row a
+-- link, replaced when a session starts and again when it ends. It ends
+-- with its link, like everything else.
+-- `finished` is the last session he saved and ended («احفظ وأنهِ»): set
+-- only by a report that says 'finished', and left alone by whatever is
+-- reported after it — a session he starts, or one he drops — so that a
+-- workout he finished is not hidden by one he backed out of.
+create table if not exists meran_link.active (
+  link_id    text primary key references meran_link.links(id) on delete cascade,
+  data       jsonb not null,               -- the shared start-of-session shape, nothing more
+  updated_at timestamptz not null default now(),
+  finished   jsonb                         -- the last report that said 'finished', same shape
+);
+
 create table if not exists meran_link.pairings (
   code_hash  text primary key,
   link_id    text not null references meran_link.links(id) on delete cascade,
@@ -121,6 +137,7 @@ alter table meran_link.owner      enable row level security;
 alter table meran_link.links      enable row level security;
 alter table meran_link.sessions   enable row level security;
 alter table meran_link.plans      enable row level security;
+alter table meran_link.active     enable row level security;
 alter table meran_link.pairings   enable row level security;
 alter table meran_link.clients    enable row level security;
 alter table meran_link.auth_codes enable row level security;
@@ -277,6 +294,7 @@ declare
   v_up    jsonb := coalesce(p->'upsert', '[]'::jsonb);
   v_rm    jsonb := coalesce(p->'remove', '[]'::jsonb);
   v_plan  jsonb := p->'plan';                -- optional: a phone that sends none leaves the stored one as it is
+  v_act   jsonb := p->'active';              -- optional, the same way: a session that started, or ended
 begin
   if not meran_link.owns(v_id, p->>'device_key') then
     return jsonb_build_object('ok', false, 'error', 'denied');
@@ -287,6 +305,9 @@ begin
     return jsonb_build_object('ok', false, 'error', 'bad_request');
   end if;
   if v_plan is not null and (jsonb_typeof(v_plan) <> 'object' or length(v_plan::text) > 200000) then
+    return jsonb_build_object('ok', false, 'error', 'bad_request');
+  end if;
+  if v_act is not null and (jsonb_typeof(v_act) <> 'object' or length(v_act::text) > 20000) then
     return jsonb_build_object('ok', false, 'error', 'bad_request');
   end if;
   select since into v_since from meran_link.links where id = v_id;
@@ -332,10 +353,18 @@ begin
     insert into meran_link.plans (link_id, data) values (v_id, v_plan)
       on conflict (link_id) do update set data = excluded.data, updated_at = now();
   end if;
+  if v_act is not null then
+    insert into meran_link.active as a (link_id, data, finished)
+      values (v_id, v_act, case when v_act->>'status' = 'finished' then v_act end)
+      on conflict (link_id) do update
+        set data = excluded.data, updated_at = now(),
+            finished = coalesce(excluded.finished, a.finished);
+  end if;
   update meran_link.links set last_sync_at = now() where id = v_id;
-  -- «plan»: said only when one was kept, so the phone knows not to send it again.
+  -- «plan», «active»: said only when one was kept, so the phone knows not to send it again.
   return jsonb_build_object('ok', true, 'count', v_n)
-    || case when v_plan is not null then jsonb_build_object('plan', true) else '{}'::jsonb end;
+    || case when v_plan is not null then jsonb_build_object('plan', true) else '{}'::jsonb end
+    || case when v_act is not null then jsonb_build_object('active', true) else '{}'::jsonb end;
 exception when sqlstate 'P0001' then
   return jsonb_build_object('ok', false, 'error', 'full');
 end $$;
@@ -531,7 +560,9 @@ end $$;
 --   mode 'since'   sessions on or after p.since, oldest first
 --   mode 'plan'    the plan as the phone last sent it, when it did, and
 --                  the recent days that have a saved session (to say
---                  whether a planned workout was done)
+--                  whether a planned workout was done); and the session
+--                  it last reported as started or ended, and when — with
+--                  the last one it reported as saved and ended
 create or replace function public.ml_read(p jsonb) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -586,6 +617,9 @@ begin
       'ok', true, 'scope', t.scope,
       'plan', (select pl.data from meran_link.plans pl where pl.link_id = t.link_id),
       'plan_updated_at', (select pl.updated_at from meran_link.plans pl where pl.link_id = t.link_id),
+      'active', (select a.data from meran_link.active a where a.link_id = t.link_id),
+      'active_updated_at', (select a.updated_at from meran_link.active a where a.link_id = t.link_id),
+      'finished', (select a.finished from meran_link.active a where a.link_id = t.link_id),
       'trained', coalesce((
         select jsonb_agg(x.day order by x.day) from (
           select distinct s.day from meran_link.sessions s

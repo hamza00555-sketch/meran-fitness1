@@ -1,11 +1,13 @@
 // ── What an assistant can ask Meran ───────────────────────────
 //
-// A Model Context Protocol server with four read-only tools:
+// A Model Context Protocol server with five read-only tools:
 //   get_latest_workout            the newest saved session
 //   list_workouts_since(since)    sessions on or after a day, oldest first
 //   get_today_plan                today in Riyadh: workout or rest, which
 //                                 workout, whether it is done, what it holds
 //   get_upcoming_schedule(days)   the days after today, the same way
+//   get_active_workout            the session he has just started, if the
+//                                 phone has said so: when, and what it holds
 // There is no tool that writes; there is nothing here to write with.
 //
 // The first two are as they were when he linked (21 Dec 2026): same
@@ -22,6 +24,11 @@
 // get_today_plan and get_upcoming_schedule, from the same functions, so a
 // client that never learns of the new tools reads the plan all the same.
 //
+// 28 Dec: «بدأ التمرين». When he presses start in Meran the phone says so,
+// and get_active_workout answers it — and, for the same reason as above,
+// so does `active_workout` inside get_latest_workout. Nothing is pushed
+// to an assistant: it learns of a started session when it asks.
+//
 // Stateless: every POST is answered on its own with a JSON body. It
 // speaks both eras of the protocol on the one endpoint —
 //   · up to 2025-11-25: `initialize`, then `tools/list` / `tools/call`
@@ -33,8 +40,9 @@
 
 import { answerWorkout } from './shape.js'
 import { todayPlan, upcomingSchedule, UPCOMING_DEFAULT, UPCOMING_MAX, TIMEZONE, DAY_STARTS_AT } from './plan.js'
+import { activeWorkout, STALE_AFTER_HOURS } from './active.js'
 
-export const SERVER_INFO = { name: 'meran-workouts', title: 'مران — سجل التمارين', version: '1.2.0' }
+export const SERVER_INFO = { name: 'meran-workouts', title: 'مران — سجل التمارين', version: '1.3.0' }
 export const MODERN = '2026-07-28'
 export const LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26']
 export const SUPPORTED = [MODERN, ...LEGACY]
@@ -43,11 +51,13 @@ export const SCOPE = 'workouts.read'
 const META_VERSION = 'io.modelcontextprotocol/protocolVersion'
 const META_SERVER = 'io.modelcontextprotocol/serverInfo'
 
-const INSTRUCTIONS = 'Meran (مران) is the user\'s own gym app. These tools read two things from it. '
+const INSTRUCTIONS = 'Meran (مران) is the user\'s own gym app. These tools read three things from it. '
   + '(1) The workout sessions the user saved: the date, and for each exercise its sets with weight (kg) and reps — '
   + 'get_latest_workout for the most recent session, list_workouts_since for everything from a given day on. '
   + '(2) The plan as the app works it out: get_today_plan says whether today is a workout or a rest day, which workout, '
   + 'whether it is done, and its planned exercises with sets and target reps; get_upcoming_schedule gives the days after today the same way. '
+  + '(3) Whether he has a workout running: get_active_workout says if the phone reported that a session started («ابدأ التمرين»), when (Riyadh time), and the exercises it started with — '
+  + 'the same is in get_latest_workout as active_workout. Nothing is pushed: you learn of a started session when you ask. '
   + `«Today» is Meran\'s day in Riyadh (${TIMEZONE}), which turns at ${DAY_STARTS_AT}. `
   + 'Read-only: nothing here can change or delete anything. '
   + 'A field that is null was not recorded or is not known — say so, and never fill it in: Meran has no place to record energy, difficulty or notes, '
@@ -173,6 +183,43 @@ const OUTPUT_SCHEMA = {
   required: ['workouts', 'count'],
 }
 // get_latest_workout's: the same, and the plan beside it (for a client that holds only the first two tools).
+const ACTIVE_SCHEMA = {
+  type: 'object',
+  properties: {
+    status: {
+      type: 'string', enum: ['active', 'unconfirmed', 'finished', 'cancelled', 'none', 'unknown'],
+      description: 'active: the phone reported that a session started and has not reported its end. '
+        + `unconfirmed: it reported the start more than ${STALE_AFTER_HOURS} hours ago and nothing since — do not take it as running. `
+        + 'finished: the last reported session ended and was saved. cancelled: it ended with nothing saved. '
+        + 'none: the phone has reported no session at all. unknown: could not be read just now.',
+    },
+    in_progress: { type: ['boolean', 'null'], description: 'true only for status active; false once the phone reported the end; null when it is not known.' },
+    session_id: { type: ['string', 'null'], description: 'Names this session — the same while it runs and when it ends — so a start can be told from one already seen.' },
+    started_at: { type: ['string', 'null'], description: 'When the session started, Riyadh time (ISO 8601, +03:00).' },
+    date: { type: ['string', 'null'], description: 'Meran\'s day in Riyadh the session belongs to (the day it started), YYYY-MM-DD.' },
+    minutes_since_start: { type: ['integer', 'null'], description: 'Minutes from the start until now.' },
+    ended_at: { type: ['string', 'null'], description: 'When it ended, Riyadh time — for finished and cancelled.' },
+    workout: { ...PLANNED_WORKOUT_SCHEMA, description: 'The session as it started: the plan day\'s name and kind, its muscles, and its exercises with sets and target reps (no weights). null for a free session with nothing in it yet, and once the session has ended.' },
+    last_finished: {
+      type: ['object', 'null'],
+      description: 'The last session he saved and ended in the app («احفظ وأنهِ»): its session_id, started_at and ended_at (Riyadh time) and its date. '
+        + 'Set only when a session is saved — never by one he dropped or backed out of — and kept when another session starts or is dropped after it. null when the phone has reported none. '
+        + 'To notice that he has just finished a workout, watch for a session_id here that you have not seen.',
+      properties: {
+        session_id: { type: 'string' },
+        started_at: { type: ['string', 'null'], description: 'Riyadh time (ISO 8601, +03:00).' },
+        ended_at: { type: ['string', 'null'], description: 'Riyadh time (ISO 8601, +03:00).' },
+        date: { type: 'string', description: 'Meran\'s day in Riyadh it belongs to, YYYY-MM-DD.' },
+      },
+      required: ['session_id', 'ended_at'],
+    },
+    reported_at: { type: ['string', 'null'], description: 'When the phone last reported, Riyadh time.' },
+    timezone: { type: 'string', description: `Always ${TIMEZONE}.` },
+    day_starts_at: { type: 'string', description: `Meran's day turns at ${DAY_STARTS_AT} Riyadh time, not at midnight.` },
+    note: { type: ['string', 'null'], description: 'What the status means in plain words, or why nothing is known; null when there is nothing to add.' },
+  },
+  required: ['status', 'in_progress', 'session_id', 'started_at', 'workout'],
+}
 const LATEST_SCHEMA = {
   type: 'object',
   properties: {
@@ -180,6 +227,7 @@ const LATEST_SCHEMA = {
     count: OUTPUT_SCHEMA.properties.count,
     today_plan: { ...TODAY_SCHEMA, description: 'Today\'s plan, exactly as get_today_plan answers it: workout or rest, which workout, whether it is done, its planned exercises with sets and target reps — or nulls with a note saying why. Read from the plan the phone sent, never worked out from the sessions above.' },
     upcoming_schedule: { ...UPCOMING_SCHEMA, description: `The next ${UPCOMING_DEFAULT} days after today, exactly as get_upcoming_schedule answers them. Empty with a note when the plan is not known.` },
+    active_workout: { ...ACTIVE_SCHEMA, description: 'Whether he has a workout running right now, exactly as get_active_workout answers it: status active when the phone reported that he pressed «ابدأ التمرين», with the time and the exercises it started with. Reported by the phone, never inferred from the sessions above.' },
   },
   required: ['workouts', 'count'],
 }
@@ -193,7 +241,9 @@ export const TOOLS = [
     description: 'Read the most recent workout session saved in Meran (مران): its date and every exercise with its sets (weight in kg, reps). '
       + 'Also carries energy_before, energy_after, difficulty and notes, which are null when not recorded. '
       + `The same answer also holds today_plan (today in Riyadh: workout or rest, which workout, whether it is done, its planned exercises with sets and target reps) and upcoming_schedule (the next ${UPCOMING_DEFAULT} days), `
-      + 'read from the plan the app sent — when the plan is not known they are null or empty with a note, never guessed. Read-only.',
+      + 'read from the plan the app sent — when the plan is not known they are null or empty with a note, never guessed. '
+      + 'And active_workout: whether a session is running right now (status active once he pressed start in the app), when it started and what it holds — '
+      + 'and its last_finished: the last session he saved and ended, to notice a workout he has just finished. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     outputSchema: LATEST_SCHEMA,
     annotations: { title: 'آخر حصة في مران', ...READ_ONLY },
@@ -249,6 +299,20 @@ export const TOOLS = [
     securitySchemes: SECURITY,
     _meta: { securitySchemes: SECURITY },
   },
+  {
+    name: 'get_active_workout',
+    title: 'الحصة الشغّالة في مران',
+    description: 'Read whether the user has a workout running in Meran (مران) right now. status is "active" once he has pressed «ابدأ التمرين» in the app and the phone reported it: '
+      + 'then started_at (Riyadh time), minutes_since_start, and workout — the session as it started, with its exercises, sets and target reps (no weights). '
+      + 'When he saves and ends it, status is "finished" and last_finished names that session; a session he drops is "cancelled" and leaves last_finished as it was. '
+      + `A start older than ${STALE_AFTER_HOURS} hours with no word since is "unconfirmed", and "none" means the phone has reported no session — never take either as running. `
+      + 'Nothing is pushed: this answers when asked. Read-only.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    outputSchema: ACTIVE_SCHEMA,
+    annotations: { title: 'الحصة الشغّالة في مران', ...READ_ONLY },
+    securitySchemes: SECURITY,
+    _meta: { securitySchemes: SECURITY },
+  },
 ]
 
 const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message, ...(data ? { data } : null) } })
@@ -263,17 +327,25 @@ function toolResult(payload, isError = false) {
   }
 }
 
-/** What the store holds of the plan, for plan.js — or { auth } when the token stopped being good. */
+/** What the store holds of the plan and of a started session, for plan.js and active.js — or { auth } when the token stopped being good. */
 async function storedPlan(read, now) {
   let r
   try { r = await read({ mode: 'plan' }) } catch { r = { ok: false, error: 'unavailable' } }
   if (!r?.ok && r?.error === 'invalid_token') return { auth: true }
   // A store that cannot answer for the plan is «not known» and says so — not an error to guess around.
-  if (!r?.ok) return { plan: null, syncedAt: null, sessionDays: [], now, unavailable: true }
-  return { plan: r.plan ?? null, syncedAt: r.plan_updated_at || null, sessionDays: r.trained || [], now }
+  if (!r?.ok) return { plan: null, syncedAt: null, sessionDays: [], now, unavailable: true, active: null, reportedAt: null, finished: null }
+  return {
+    plan: r.plan ?? null, syncedAt: r.plan_updated_at || null, sessionDays: r.trained || [], now,
+    active: r.active ?? null, reportedAt: r.active_updated_at || null, finished: r.finished ?? null,
+  }
 }
 
 async function callTool(name, args, read, now) {
+  if (name === 'get_active_workout') {
+    const stored = await storedPlan(read, now)
+    if (stored.auth) return { auth: true }
+    return { result: toolResult(activeWorkout(stored)) }
+  }
   if (name === 'get_today_plan' || name === 'get_upcoming_schedule') {
     const stored = await storedPlan(read, now)
     if (stored.auth) return { auth: true }
@@ -297,6 +369,8 @@ async function callTool(name, args, read, now) {
       workouts, count: workouts.length,
       today_plan: todayPlan(stored),
       upcoming_schedule: upcomingSchedule({ ...stored, days: UPCOMING_DEFAULT }),
+      // «بدأ التمرين», the same way: what the phone reported, as get_active_workout answers it.
+      active_workout: activeWorkout(stored),
     }) }
   }
   if (name === 'list_workouts_since') {

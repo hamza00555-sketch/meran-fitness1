@@ -375,6 +375,11 @@ export default function App() {
   const linkSeen = useRef(null)
   linkSeen.current = { sessions, exerciseMapping }
   const linkPlan = useRef(null)   // what today's plan is worked out from (set below, once the day is known)
+  // «بدأ التمرين»: the link also says when a session starts and when it
+  // ends (src/assistantLink/active.js). Watched like the rest — the
+  // session starts on the phone whether or not anything reaches a server.
+  const linkActive = useRef(null)
+  linkActive.current = { active, sessions, mapping: exerciseMapping, repTarget }
   useEffect(() => {
     if (!ASSISTANT_LINK_ENABLED) return undefined
     let stop = null, gone = false
@@ -383,11 +388,14 @@ export default function App() {
       linkRuntime.current = m
       m.noteSessions(linkSeen.current.sessions, linkSeen.current.exerciseMapping)
       m.notePlan(linkPlan.current)
+      m.noteActive(linkActive.current)
       stop = m.startLinkRuntime()
     }).catch(() => {})
     return () => { gone = true; stop?.() }
   }, [])
   useEffect(() => { linkRuntime.current?.noteSessions(sessions, exerciseMapping) }, [sessions, exerciseMapping])
+  const activeId = active?.id ?? null
+  useEffect(() => { linkRuntime.current?.noteActive(linkActive.current) }, [activeId])
   useEffect(() => { ls.set('hf_xp',       xp)       },             [xp])
   useEffect(() => { ls.set('hf_active',   active)   },             [active])
   useEffect(() => { ls.set('hf_profile',  profile)  },             [profile])

@@ -163,3 +163,55 @@ export const PLAN_KEYS = {
   workout: ['name', 'name_ar', 'muscles', 'exercises'],
   exercise: ['name', 'name_ar', 'sets', 'reps_min', 'reps_max', 'reps_unit'],
 }
+
+// ── A workout he has just started, as an assistant may see it ──
+//
+// Hamza (28 Dec): when he presses «ابدأ التمرين» the linked assistant
+// should be able to see that he has started — so it can give him the
+// day's workout. The phone says so once when a session starts and once
+// when it ends (src/assistantLink/active.js, link.js); this is what that
+// may carry, and nothing else:
+//
+//   { v: 1, id: '1766941512000', started_at: '2026-12-28T15:05:12.000Z',
+//     status: 'active',
+//     workout: { name: 'Push A', name_ar: 'دفع A', muscles: ['Chest'],
+//                exercises: [ { name: 'Bench Press', sets: 4, reps_min: 12, reps_max: 15 } ] } }
+//   { v: 1, id: '…', started_at: '…', status: 'finished', ended_at: '…', workout: null }
+//
+// `status` is 'active', 'finished' (it was saved) or 'cancelled' (it ended
+// with nothing saved). `workout` is the session as it started, in the
+// plan's shape — null for a session with nothing in it yet, and once it
+// has ended (what he did is then a saved workout like any other). No
+// weights, no sets as he ticks them, no deload, no title of his own.
+
+export const ACTIVE_VERSION = 1
+export const ACTIVE_STATUSES = ['active', 'finished', 'cancelled']
+const FROM = Date.UTC(2020, 0, 1), UNTIL = Date.UTC(2100, 0, 1)
+/** A moment as an ISO string, or null when it is not one. */
+const instant = (v) => {
+  if (typeof v !== 'string' || v.length > 40) return null
+  const t = Date.parse(v)
+  return Number.isFinite(t) && t > FROM && t < UNTIL ? new Date(t).toISOString() : null
+}
+
+/** The start (or the end) of a session in the shared shape, or null when it is not one (then nothing is stored). */
+export function cleanActive(a) {
+  if (!a || typeof a !== 'object' || a.v !== ACTIVE_VERSION) return null
+  const id = text(a.id, 64)
+  const started_at = instant(a.started_at)
+  if (!id || !started_at || !ACTIVE_STATUSES.includes(a.status)) return null
+  const out = { v: ACTIVE_VERSION, id, started_at, status: a.status }
+  if (a.status !== 'active') {
+    const ended = instant(a.ended_at)
+    if (ended) out.ended_at = ended
+  }
+  out.workout = a.status === 'active' ? cleanPlannedWorkout(a.workout) : null
+  return out
+}
+
+/** Every key the start of a session may carry, for the test that nothing else leaks. */
+export const ACTIVE_KEYS = {
+  active: ['v', 'id', 'started_at', 'status', 'ended_at', 'workout'],
+  workout: PLAN_KEYS.workout,
+  exercise: PLAN_KEYS.exercise,
+}
