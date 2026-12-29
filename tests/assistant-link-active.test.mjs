@@ -202,7 +202,7 @@ test('an assistant reads the started session with get_active_workout — and, wi
   const report = (status, extra = {}) => activeReport({ id: sessionKey(s), startedAt: startedAt(s), status, session: s, repTarget: REPS, ...extra })
 
   // Five tools, all of them reads, under the one scope he granted.
-  assert.deepEqual(TOOLS.map(x => x.name), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule', 'get_active_workout'])
+  assert.deepEqual(TOOLS.map(x => x.name).slice(0, 5), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule', 'get_active_workout'])
   const tool = TOOLS[4]
   assert.deepEqual(tool.inputSchema, { type: 'object', properties: {}, additionalProperties: false })
   assert.deepEqual(tool.annotations, { title: tool.title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false })
@@ -231,7 +231,7 @@ test('an assistant reads the started session with get_active_workout — and, wi
   // The client that only has the first two tools: the same answer, in the tool it has — after everything it had.
   const latest = await t.mcp(c.access, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'get_latest_workout', arguments: {} } })
   const out = latest.json.result.structuredContent
-  assert.deepEqual(Object.keys(out), ['workouts', 'count', 'today_plan', 'upcoming_schedule', 'active_workout'])
+  assert.deepEqual(Object.keys(out), ['workouts', 'count', 'today_plan', 'upcoming_schedule', 'active_workout', 'change_requests'])
   assert.deepEqual(out.active_workout, running.out, 'active_workout is get_active_workout\'s answer, key for key')
   assert.deepEqual(JSON.parse(latest.json.result.content[0].text), out)
   assert.deepEqual([out.count, out.workouts[0].date, out.workouts[0].exercises[0].name], [1, '2026-12-26', 'Leg Press'], 'the saved session is answered as before')

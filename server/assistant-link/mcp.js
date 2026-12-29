@@ -29,6 +29,16 @@
 // so does `active_workout` inside get_latest_workout. Nothing is pushed
 // to an assistant: it learns of a started session when it asks.
 //
+// 29 Dec: «ابا دوت يقدر يتحكم بالتطبيق» — his plan, today's weights, his
+// settings; «كله بموافقتي». Six more tools, and they are the first that
+// are not reads: four FILE A REQUEST (propose_plan_edit, propose_new_plan,
+// propose_today_weights, propose_settings), one reads how its requests
+// ended, one takes a waiting one back. Filing changes nothing: the phone
+// shows the request and applies it only on his approval, by the app's own
+// rules. They need the scope «changes.propose», which he grants — or not —
+// on the consent page; a link with reading only is told so, in words.
+// There is still no tool that touches his saved log.
+//
 // Stateless: every POST is answered on its own with a JSON body. It
 // speaks both eras of the protocol on the one endpoint —
 //   · up to 2025-11-25: `initialize`, then `tools/list` / `tools/call`
@@ -41,8 +51,11 @@
 import { answerWorkout } from './shape.js'
 import { todayPlan, upcomingSchedule, UPCOMING_DEFAULT, UPCOMING_MAX, TIMEZONE, DAY_STARTS_AT } from './plan.js'
 import { activeWorkout, STALE_AFTER_HOURS } from './active.js'
+import { checkRequest, REQUEST_VERSION, REQUEST_LIMITS, PLAN_OPS } from './shape.js'
+import { answerRequest, answerRequests, requestTtl, PROPOSE_SCOPE, scopeHas } from './requests.js'
+import { appDay } from './plan.js'
 
-export const SERVER_INFO = { name: 'meran-workouts', title: 'مران — سجل التمارين', version: '1.3.0' }
+export const SERVER_INFO = { name: 'meran-workouts', title: 'مران — سجل التمارين', version: '1.4.0' }
 export const MODERN = '2026-07-28'
 export const LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26']
 export const SUPPORTED = [MODERN, ...LEGACY]
@@ -51,7 +64,7 @@ export const SCOPE = 'workouts.read'
 const META_VERSION = 'io.modelcontextprotocol/protocolVersion'
 const META_SERVER = 'io.modelcontextprotocol/serverInfo'
 
-const INSTRUCTIONS = 'Meran (مران) is the user\'s own gym app. These tools read three things from it. '
+const INSTRUCTIONS = 'Meran (مران) is the user\'s own gym app. These tools read three things from it, and — if the user allowed it — ask for changes. '
   + '(1) The workout sessions the user saved: the date, and for each exercise its sets with weight (kg) and reps — '
   + 'get_latest_workout for the most recent session, list_workouts_since for everything from a given day on. '
   + '(2) The plan as the app works it out: get_today_plan says whether today is a workout or a rest day, which workout, '
@@ -59,7 +72,10 @@ const INSTRUCTIONS = 'Meran (مران) is the user\'s own gym app. These tools r
   + '(3) Whether he has a workout running: get_active_workout says if the phone reported that a session started («ابدأ التمرين»), when (Riyadh time), and the exercises it started with — '
   + 'the same is in get_latest_workout as active_workout. Nothing is pushed: you learn of a started session when you ask. '
   + `«Today» is Meran\'s day in Riyadh (${TIMEZONE}), which turns at ${DAY_STARTS_AT}. `
-  + 'Read-only: nothing here can change or delete anything. '
+  + '(4) Asking for a change: propose_plan_edit, propose_new_plan, propose_today_weights and propose_settings each FILE A REQUEST. '
+  + 'A request changes nothing by itself: the user sees it in the Meran app on his phone and approves or refuses it there, and only then is it applied. '
+  + 'So never tell him a change is done because you filed it — say it is waiting for his approval in Meran, and read list_change_requests (or change_requests in get_latest_workout) to learn how it ended. '
+  + 'Nothing here can touch his saved workouts, his streak or his rest days. '
   + 'A field that is null was not recorded or is not known — say so, and never fill it in: Meran has no place to record energy, difficulty or notes, '
   + 'and a plan is null until the phone has sent it or after a day that did not go to plan (the `note` says which).'
 
@@ -182,6 +198,47 @@ const OUTPUT_SCHEMA = {
   },
   required: ['workouts', 'count'],
 }
+// A request for a change, as its assistant reads it back (requests.js).
+const REQUEST_SCHEMA = {
+  type: 'object',
+  properties: {
+    id: { type: 'string', description: 'Names the request, for list_change_requests and withdraw_change_request.' },
+    kind: { type: 'string', enum: ['plan_edit', 'new_plan', 'today_weights', 'settings'] },
+    status: {
+      type: 'string', enum: ['pending', 'applied', 'rejected', 'failed', 'expired', 'withdrawn'],
+      description: 'pending: waiting for him in the app, nothing changed yet. applied: he approved it and it was applied. rejected: he refused it. '
+        + 'failed: he approved it but the app could not apply it as asked (see reason). expired: not answered in time. withdrawn: taken back. Only "applied" means anything changed.',
+    },
+    status_meaning: { type: 'string', description: 'The status in plain words.' },
+    reason: { type: ['string', 'null'], description: 'For failed: why the app could not apply it. For applied: set only when it was applied in part, saying which part was not.' },
+    summary: { type: 'string', description: 'What was asked, in a line.' },
+    asked: { type: 'object', description: 'What was asked, as it was filed.' },
+    note: { type: ['string', 'null'], description: 'The note you sent with it.' },
+    created_at: { type: ['string', 'null'], description: 'Riyadh time (ISO 8601, +03:00).' },
+    expires_at: { type: ['string', 'null'], description: 'While pending: when it lapses if he has not answered. Riyadh time.' },
+    resolved_at: { type: ['string', 'null'], description: 'When it ended. Riyadh time.' },
+  },
+  required: ['id', 'kind', 'status'],
+}
+const REQUESTS_SCHEMA = {
+  type: 'object',
+  properties: {
+    requests: { type: 'array', items: REQUEST_SCHEMA, description: 'The requests this connection filed, newest first.' },
+    count: { type: 'integer' },
+    pending: { type: 'integer', description: 'How many are still waiting for him.' },
+    can_propose: { type: 'boolean', description: 'Whether this connection may file requests at all. false: it may only read.' },
+    note: { type: ['string', 'null'] },
+  },
+  required: ['requests', 'count', 'can_propose'],
+}
+const FILED_SCHEMA = {
+  type: 'object',
+  properties: {
+    request: REQUEST_SCHEMA,
+    message: { type: 'string', description: 'What to tell the user: it is waiting for his approval in the Meran app.' },
+  },
+  required: ['request', 'message'],
+}
 // get_latest_workout's: the same, and the plan beside it (for a client that holds only the first two tools).
 const ACTIVE_SCHEMA = {
   type: 'object',
@@ -228,11 +285,17 @@ const LATEST_SCHEMA = {
     today_plan: { ...TODAY_SCHEMA, description: 'Today\'s plan, exactly as get_today_plan answers it: workout or rest, which workout, whether it is done, its planned exercises with sets and target reps — or nulls with a note saying why. Read from the plan the phone sent, never worked out from the sessions above.' },
     upcoming_schedule: { ...UPCOMING_SCHEMA, description: `The next ${UPCOMING_DEFAULT} days after today, exactly as get_upcoming_schedule answers them. Empty with a note when the plan is not known.` },
     active_workout: { ...ACTIVE_SCHEMA, description: 'Whether he has a workout running right now, exactly as get_active_workout answers it: status active when the phone reported that he pressed «ابدأ التمرين», with the time and the exercises it started with. Reported by the phone, never inferred from the sessions above.' },
+    change_requests: { ...REQUESTS_SCHEMA, description: 'The last few change requests this connection filed and how each ended, as list_change_requests answers them. Only "applied" means he approved it and something changed.' },
   },
   required: ['workouts', 'count'],
 }
+const NOTE_PROP = { type: 'string', maxLength: REQUEST_LIMITS.note, description: 'A short note to the user on why you ask, in his language. He reads it on the request in the app.' }
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+// Filing a request is not a read, and it is not destructive: nothing of his changes until he approves it in the app.
+const FILES_REQUEST = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
 const SECURITY = [{ type: 'oauth2', scopes: [SCOPE] }]
+const SECURITY_PROPOSE = [{ type: 'oauth2', scopes: [PROPOSE_SCOPE] }]
+const APPROVAL = 'This files a request and changes nothing by itself: the user sees it in the Meran app and approves or refuses it there. Tell him it is waiting for his approval in Meran — never that it is done.'
 
 export const TOOLS = [
   {
@@ -313,7 +376,203 @@ export const TOOLS = [
     securitySchemes: SECURITY,
     _meta: { securitySchemes: SECURITY },
   },
+  {
+    name: 'propose_plan_edit',
+    title: 'اقترح تعديل على خطتي',
+    description: 'Ask to change rows of the user\'s training plan in Meran (مران): the sets, target reps or rest of an exercise on a plan day, swapping an exercise for another, adding one, removing one, or moving one. '
+      + 'Name the plan day and the exercise exactly as get_today_plan and get_upcoming_schedule give them. Several changes can go in one request; they are applied together or not at all. '
+      + APPROVAL,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        changes: {
+          type: 'array', minItems: 1, maxItems: REQUEST_LIMITS.changes,
+          items: {
+            type: 'object',
+            properties: {
+              op: { type: 'string', enum: PLAN_OPS, description: 'set_sets (sets) · set_reps (reps_min, reps_max) · set_rest (rest_seconds) · swap (to) · add (the exercise named is added to the day; sets, muscle optional) · remove · move (position).' },
+              day: { type: 'string', description: 'The plan day\'s name, e.g. "Push A" — as workout.name in get_today_plan / get_upcoming_schedule.' },
+              exercise: { type: 'string', description: 'The exercise\'s name on that day (for add: the exercise to add).' },
+              sets: { type: 'integer', minimum: REQUEST_LIMITS.sets[0], maximum: REQUEST_LIMITS.sets[1] },
+              reps_min: { type: 'integer', minimum: REQUEST_LIMITS.reps[0], maximum: REQUEST_LIMITS.reps[1] },
+              reps_max: { type: 'integer', minimum: REQUEST_LIMITS.reps[0], maximum: REQUEST_LIMITS.reps[1] },
+              rest_seconds: { type: 'integer', minimum: REQUEST_LIMITS.rest[0], maximum: REQUEST_LIMITS.rest[1] },
+              to: { type: 'string', description: 'For swap: the exercise to put in its place.' },
+              muscle: { type: 'string', description: 'For add, when the exercise may not be in Meran\'s catalogue: one of Chest, Back, Shoulders, Biceps, Triceps, Legs, Core, Cardio.' },
+              position: { type: 'integer', minimum: 1, description: 'For move: the place in the day, counted from 1.' },
+            },
+            required: ['op', 'day', 'exercise'],
+            additionalProperties: false,
+          },
+        },
+        note: NOTE_PROP,
+      },
+      required: ['changes'],
+      additionalProperties: false,
+    },
+    outputSchema: FILED_SCHEMA,
+    annotations: { title: 'اقترح تعديل على خطتي', ...FILES_REQUEST },
+    securitySchemes: SECURITY_PROPOSE,
+    _meta: { securitySchemes: SECURITY_PROPOSE },
+  },
+  {
+    name: 'propose_new_plan',
+    title: 'اقترح خطة جديدة',
+    description: 'Ask to replace the user\'s whole training plan in Meran (مران) with a new one: its days in order, each with its exercises, their sets and, if you wish, target reps and rest. '
+      + 'Replacing a plan is a change of plan by the app\'s own rules: it restarts the plan at its first day and may cost him his streak — the app tells him so before he approves. For small changes use propose_plan_edit instead. '
+      + APPROVAL,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        plan: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', maxLength: 40, description: 'The plan\'s name.' },
+            days: {
+              type: 'array', minItems: 1, maxItems: REQUEST_LIMITS.planDays,
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string', maxLength: 40, description: 'The day\'s name, e.g. "Push", "Pull", "Legs".' },
+                  exercises: {
+                    type: 'array', minItems: 1, maxItems: REQUEST_LIMITS.dayExercises,
+                    items: {
+                      type: 'object',
+                      properties: {
+                        name: { type: 'string' },
+                        sets: { type: 'integer', minimum: REQUEST_LIMITS.sets[0], maximum: REQUEST_LIMITS.sets[1], description: 'Default 3.' },
+                        reps_min: { type: 'integer', minimum: REQUEST_LIMITS.reps[0], maximum: REQUEST_LIMITS.reps[1] },
+                        reps_max: { type: 'integer', minimum: REQUEST_LIMITS.reps[0], maximum: REQUEST_LIMITS.reps[1] },
+                        rest_seconds: { type: 'integer', minimum: REQUEST_LIMITS.rest[0], maximum: REQUEST_LIMITS.rest[1] },
+                        muscle: { type: 'string', description: 'When the exercise may not be in Meran\'s catalogue: one of Chest, Back, Shoulders, Biceps, Triceps, Legs, Core, Cardio.' },
+                      },
+                      required: ['name'],
+                      additionalProperties: false,
+                    },
+                  },
+                },
+                required: ['name', 'exercises'],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ['days'],
+          additionalProperties: false,
+        },
+        note: NOTE_PROP,
+      },
+      required: ['plan'],
+      additionalProperties: false,
+    },
+    outputSchema: FILED_SCHEMA,
+    annotations: { title: 'اقترح خطة جديدة', ...FILES_REQUEST },
+    securitySchemes: SECURITY_PROPOSE,
+    _meta: { securitySchemes: SECURITY_PROPOSE },
+  },
+  {
+    name: 'propose_today_weights',
+    title: 'اقترح أوزان حصة اليوم',
+    description: 'Ask to set the weight (kg) and/or reps of exercises in today\'s session in Meran (مران): once he approves, they are filled in on the sets he has not done yet — in the session running now, or the one he starts today. '
+      + 'Name the exercises as get_active_workout or get_today_plan give them. It is for today only and lapses when Meran\'s day turns (03:00 Riyadh). You do not see whether he is in a deload; the app shows him its own number beside yours. '
+      + APPROVAL,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        exercises: {
+          type: 'array', minItems: 1, maxItems: REQUEST_LIMITS.todayExercises,
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              weight: { type: 'number', minimum: REQUEST_LIMITS.weight[0], maximum: REQUEST_LIMITS.weight[1], description: 'Kilograms, for every set not done yet.' },
+              reps: { type: 'integer', minimum: REQUEST_LIMITS.reps[0], maximum: REQUEST_LIMITS.reps[1], description: 'Reps to aim for on every set not done yet.' },
+            },
+            required: ['name'],
+            additionalProperties: false,
+          },
+        },
+        note: NOTE_PROP,
+      },
+      required: ['exercises'],
+      additionalProperties: false,
+    },
+    outputSchema: FILED_SCHEMA,
+    annotations: { title: 'اقترح أوزان حصة اليوم', ...FILES_REQUEST },
+    securitySchemes: SECURITY_PROPOSE,
+    _meta: { securitySchemes: SECURITY_PROPOSE },
+  },
+  {
+    name: 'propose_settings',
+    title: 'اقترح تغيير في الإعدادات',
+    description: 'Ask to change the user\'s training settings in Meran (مران): his general rep target, how many days a week he trains, starting or ending a deload, or skipping today\'s plan day. Give only what you want changed. '
+      + 'Changing the days a week may cost him his streak by the app\'s rules, and skipping a plan day does not excuse today\'s workout — the app tells him both before he approves. '
+      + APPROVAL,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rep_target: {
+          type: 'object',
+          properties: {
+            min: { type: 'integer', minimum: REQUEST_LIMITS.reps[0], maximum: REQUEST_LIMITS.reps[1] },
+            max: { type: 'integer', minimum: REQUEST_LIMITS.reps[0], maximum: REQUEST_LIMITS.reps[1] },
+          },
+          required: ['min', 'max'], additionalProperties: false,
+          description: 'The rep range every exercise aims for, except those he gave a range of their own.',
+        },
+        days_per_week: { type: 'integer', enum: REQUEST_LIMITS.daysPerWeek },
+        deload: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['start', 'end'] },
+            days: { type: 'integer', minimum: REQUEST_LIMITS.deloadDays[0], maximum: REQUEST_LIMITS.deloadDays[1], description: 'For start.' },
+            percent: { type: 'integer', minimum: REQUEST_LIMITS.deloadPercent[0], maximum: REQUEST_LIMITS.deloadPercent[1], description: 'For start: how much lighter the weights are.' },
+          },
+          required: ['action'], additionalProperties: false,
+        },
+        skip_today: { type: 'boolean', description: 'true: move the plan on to its next day.' },
+        note: NOTE_PROP,
+      },
+      additionalProperties: false,
+    },
+    outputSchema: FILED_SCHEMA,
+    annotations: { title: 'اقترح تغيير في الإعدادات', ...FILES_REQUEST },
+    securitySchemes: SECURITY_PROPOSE,
+    _meta: { securitySchemes: SECURITY_PROPOSE },
+  },
+  {
+    name: 'list_change_requests',
+    title: 'طلباتي في مران',
+    description: 'Read the change requests this connection filed in Meran (مران), newest first, and how each ended: pending (still waiting for the user in the app), applied, rejected, failed (with the reason), expired or withdrawn. '
+      + 'Only "applied" means anything was changed. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'integer', minimum: 1, maximum: 30, description: 'Most requests to return (default 10).' } },
+      additionalProperties: false,
+    },
+    outputSchema: REQUESTS_SCHEMA,
+    annotations: { title: 'طلباتي في مران', ...READ_ONLY },
+    securitySchemes: SECURITY,
+    _meta: { securitySchemes: SECURITY },
+  },
+  {
+    name: 'withdraw_change_request',
+    title: 'اسحب طلب',
+    description: 'Take back a change request you filed in Meran (مران) that is still waiting for the user. Changes nothing of his; a request already answered cannot be taken back.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'The request\'s id.' } },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    outputSchema: { type: 'object', properties: { withdrawn: { type: 'boolean' }, id: { type: 'string' }, message: { type: 'string' } }, required: ['withdrawn'] },
+    annotations: { title: 'اسحب طلب', ...FILES_REQUEST, idempotentHint: true },
+    securitySchemes: SECURITY_PROPOSE,
+    _meta: { securitySchemes: SECURITY_PROPOSE },
+  },
 ]
+
+/** The names of the tools that file or take back a request — the only ones that are not reads. */
+export const REQUEST_TOOLS = ['propose_plan_edit', 'propose_new_plan', 'propose_today_weights', 'propose_settings', 'withdraw_change_request']
 
 const rpcError = (id, code, message, data) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message, ...(data ? { data } : null) } })
 const rpcResult = (id, result) => ({ jsonrpc: '2.0', id, result })
@@ -333,14 +592,70 @@ async function storedPlan(read, now) {
   try { r = await read({ mode: 'plan' }) } catch { r = { ok: false, error: 'unavailable' } }
   if (!r?.ok && r?.error === 'invalid_token') return { auth: true }
   // A store that cannot answer for the plan is «not known» and says so — not an error to guess around.
-  if (!r?.ok) return { plan: null, syncedAt: null, sessionDays: [], now, unavailable: true, active: null, reportedAt: null, finished: null }
+  if (!r?.ok) return { plan: null, syncedAt: null, sessionDays: [], now, unavailable: true, active: null, reportedAt: null, finished: null, requests: [] }
   return {
     plan: r.plan ?? null, syncedAt: r.plan_updated_at || null, sessionDays: r.trained || [], now,
     active: r.active ?? null, reportedAt: r.active_updated_at || null, finished: r.finished ?? null,
+    requests: r.requests || [],
   }
 }
 
-async function callTool(name, args, read, now) {
+const READ_ONLY_LINK = 'This connection may only read Meran: the user did not allow it to ask for changes. '
+  + 'To allow it, he removes Meran from ChatGPT and adds it again, and on Meran\'s page leaves «يقترح تغييرات» ticked. Nothing was filed.'
+const WHY_NOT = {
+  insufficient_scope: READ_ONLY_LINK,
+  full: 'Ten requests are already waiting for him in the app. Wait for him to answer some (list_change_requests), or take one back (withdraw_change_request). Nothing was filed.',
+  busy: 'Too many requests in a short time. Try again later. Nothing was filed.',
+}
+
+/** The request one of the propose tools was called for, in the shape shape.js checks — or the problem with the arguments. */
+function requestFrom(name, args, now) {
+  const a = args && typeof args === 'object' ? args : {}
+  const base = { v: REQUEST_VERSION, note: a.note }
+  if (name === 'propose_plan_edit') return { ...base, kind: 'plan_edit', changes: a.changes }
+  if (name === 'propose_new_plan') return { ...base, kind: 'new_plan', plan: a.plan }
+  // «Today» is Meran's day in Riyadh at the moment of asking: the phone applies it to that day and no other.
+  if (name === 'propose_today_weights') return { ...base, kind: 'today_weights', date: appDay(now), exercises: a.exercises }
+  return {
+    ...base, kind: 'settings',
+    rep_target: a.rep_target, days_per_week: a.days_per_week, deload: a.deload, skip_day: a.skip_today === true ? true : undefined,
+  }
+}
+
+async function callTool(name, args, read, now, { requests = null, scope = '' } = {}) {
+  if (['propose_plan_edit', 'propose_new_plan', 'propose_today_weights', 'propose_settings'].includes(name)) {
+    if (!scopeHas(scope, PROPOSE_SCOPE) || !requests) return { result: toolResult(READ_ONLY_LINK, true) }
+    const checked = checkRequest(requestFrom(name, args, now))
+    if (!checked.ok) return { result: toolResult(`The request was not filed: ${checked.problems.join(' ')}`, true) }
+    const r = await requests.file(checked.data, requestTtl(checked.data.kind, now))
+    if (!r?.ok) {
+      if (r?.error === 'invalid_token') return { auth: true }
+      return { result: toolResult(WHY_NOT[r?.error] || 'The request could not be filed just now. Nothing was changed. Try again in a moment.', true) }
+    }
+    const request = answerRequest({ id: r.id, data: checked.data, status: 'pending', created_at: new Date(now).toISOString(), expires_at: r.expires_at, resolved_at: null })
+    return { result: toolResult({
+      request,
+      message: 'Filed. It is now waiting for the user\'s approval in the Meran app on his phone — he sees it when the app is open. Nothing has changed yet: do not tell him it is done. Check list_change_requests later to learn whether he approved it.',
+    }) }
+  }
+  if (name === 'list_change_requests') {
+    const limit = Number.isInteger(args?.limit) ? Math.min(30, Math.max(1, args.limit)) : 10
+    let r
+    try { r = requests ? await requests.list(limit) : { ok: false } } catch { r = { ok: false } }
+    if (!r?.ok && r?.error === 'invalid_token') return { auth: true }
+    return { result: toolResult(answerRequests({ rows: r?.ok ? r.requests : [], scope, unavailable: !r?.ok })) }
+  }
+  if (name === 'withdraw_change_request') {
+    if (!scopeHas(scope, PROPOSE_SCOPE) || !requests) return { result: toolResult(READ_ONLY_LINK, true) }
+    const id = typeof args?.id === 'string' ? args.id.trim() : ''
+    if (!/^[A-Za-z0-9_-]{8,40}$/.test(id)) return { result: toolResult('`id` must be a request id, as list_change_requests gives it.', true) }
+    const r = await requests.withdraw(id)
+    if (!r?.ok && r?.error === 'invalid_token') return { auth: true }
+    if (!r?.ok && r?.error === 'insufficient_scope') return { result: toolResult(READ_ONLY_LINK, true) }
+    return { result: toolResult(r?.ok
+      ? { withdrawn: true, id, message: 'Taken back. Nothing was changed.' }
+      : { withdrawn: false, id, message: 'No request of yours with that id is still waiting: it was already answered, lapsed, or was taken back.' }) }
+  }
   if (name === 'get_active_workout') {
     const stored = await storedPlan(read, now)
     if (stored.auth) return { auth: true }
@@ -371,6 +686,8 @@ async function callTool(name, args, read, now) {
       upcoming_schedule: upcomingSchedule({ ...stored, days: UPCOMING_DEFAULT }),
       // «بدأ التمرين», the same way: what the phone reported, as get_active_workout answers it.
       active_workout: activeWorkout(stored),
+      // And how the requests this connection filed ended (the last few) — list_change_requests' answer.
+      change_requests: answerRequests({ rows: stored.requests, scope, unavailable: !!stored.unavailable }),
     }) }
   }
   if (name === 'list_workouts_since') {
@@ -394,9 +711,11 @@ async function callTool(name, args, read, now) {
  * @param {object} o.headers  lower-cased request headers
  * @param {(q: object) => Promise<object>} o.read  reads with the caller's token
  * @param {number} [o.now]  the moment «today» is read at
+ * @param {object} [o.requests]  files, lists and takes back requests with the caller's token ({ file, list, withdraw })
+ * @param {string} [o.scope]  what the caller's token was granted
  * @returns {Promise<{ status: number, body?: object, auth?: boolean }>}  `auth`: the token stopped being good
  */
-export async function handleMcp({ message, headers = {}, read, now = Date.now() }) {
+export async function handleMcp({ message, headers = {}, read, now = Date.now(), requests = null, scope = '' }) {
   if (Array.isArray(message) || !message || typeof message !== 'object' || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
     return { status: 400, body: rpcError(message?.id, -32600, 'Invalid Request') }
   }
@@ -448,7 +767,7 @@ export async function handleMcp({ message, headers = {}, read, now = Date.now() 
       return done({ tools: TOOLS, ...(modern ? { ttlMs: 3600000, cacheScope: 'public' } : null) })
     case 'tools/call': {
       if (!params || typeof params.name !== 'string') return { status: 200, body: rpcError(id, -32602, 'Invalid params: a tool name is required') }
-      const out = await callTool(params.name, params.arguments, read, now)
+      const out = await callTool(params.name, params.arguments, read, now, { requests, scope })
       if (out.auth) return { status: 401, auth: true }
       if (out.unknown) return { status: 200, body: rpcError(id, -32602, `Unknown tool: ${params.name}`) }
       return done(out.result)

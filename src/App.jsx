@@ -380,6 +380,10 @@ export default function App() {
   // session starts on the phone whether or not anything reaches a server.
   const linkActive = useRef(null)
   linkActive.current = { active, sessions, mapping: exerciseMapping, repTarget }
+  // «المساعد يطلب» (src/components/assistant/AssistantRequests.jsx): the
+  // sheet a change the assistant asked for waits on. Fetched with the
+  // link's runtime, so a build without the link has none of it.
+  const [AssistantRequests, setAssistantRequests] = useState(null)
   useEffect(() => {
     if (!ASSISTANT_LINK_ENABLED) return undefined
     let stop = null, gone = false
@@ -390,6 +394,7 @@ export default function App() {
       m.notePlan(linkPlan.current)
       m.noteActive(linkActive.current)
       stop = m.startLinkRuntime()
+      import('./components/assistant/AssistantRequests.jsx').then(c => { if (!gone) setAssistantRequests(() => c.default) }).catch(() => {})
     }).catch(() => {})
     return () => { gone = true; stop?.() }
   }, [])
@@ -629,7 +634,11 @@ export default function App() {
       id:           Date.now(),
       date:         new Date().toISOString(),
       duration:     null,
-      exercises,
+      // «ربط المساعد»: weights the assistant asked for today and he
+      // approved before starting (src/assistantLink/requests.js) are
+      // written on the sets here. Without a link, or with nothing
+      // approved for today, the exercises are as the app built them.
+      exercises:    linkRuntime.current?.prepFor?.(exercises, { mapping: exerciseMapping }) || exercises,
       planDayName:  planDay.name,
       planDayIndex: planIndex,
       // The plan it was a day of (an optional field the old design
@@ -1436,6 +1445,45 @@ export default function App() {
     setGoalsTick(t => t + 1)
   }, [])
 
+  // ── «المساعد يطلب»: applying a request he approved ──────────
+  // What a request would do is worked out by src/assistantLink/requests.js
+  // from the app as it stands; this runs it, and only through the paths
+  // the app already has: «خطتي»'s edit (editPlan — free for the streak),
+  // a new plan (commitPlan — a switch, with the streak's rule as the
+  // sheet told him), the session's own update, Settings' rep target, the
+  // change of days (applyFrequencyChange), the deload's start and end,
+  // and the plan's skip. Never his saved sessions.
+  const applyAssistantRequest = useCallback((fx) => {
+    if (!fx || typeof fx !== 'object') return { ok: false, reason: 'Nothing to apply.' }
+    if (fx.plan) {
+      if (fx.plan.mode === 'edit') {
+        if (!editPlan(fx.plan.next)) return { ok: false, reason: 'The app refused the edited plan.' }
+        pushAlert('📋', 'انطبق تعديل المساعد على خطتك')
+      } else {
+        if (validatePlan(fx.plan.next)) return { ok: false, reason: 'The app refused the new plan.' }
+        commitPlan(fx.plan.next, { breakStreak: !!fx.plan.breakStreak })
+      }
+    }
+    if (fx.today?.running && typeof fx.today.patch === 'function') {
+      updateActive(prev => ({ ...prev, exercises: fx.today.patch(prev.exercises || []) }))
+      pushAlert('🏋️', 'انحطت أوزان المساعد على مجموعاتك الباقية')
+    } else if (fx.today) {
+      pushAlert('🏋️', 'أوزان المساعد جاهزة لتمرين اليوم')
+    }
+    const st = fx.settings
+    if (st) {
+      if (st.repTarget) { setRepTarget(prev => ({ ...prev, ...st.repTarget })); pushAlert('✅', 'تغيّرت عدّاتك العامة') }
+      if (st.frequency) applyFrequencyChange({ daysPerWeek: st.frequency.daysPerWeek }, { breakStreak: !!st.frequency.breakStreak })
+      if (st.deloadStart) {
+        setRecoveryCfg(prev => startDeload(prev, todayKey(), { days: st.deloadStart.days, pct: st.deloadStart.pct }))
+        pushAlert('💧', `بدأت فترة ديلود — أوزانك أخف بـ${st.deloadStart.pct}٪`)
+      }
+      if (st.deloadEnd) finishDeload()
+      if (st.skip) skipPlanDay()
+    }
+    return { ok: true }
+  }, [editPlan, commitPlan, updateActive, applyFrequencyChange, finishDeload, skipPlanDay, pushAlert])
+
   const overrideRecoveryDay = useCallback(() => {
     const today = todayKey()
     setRecoveryCfg(prev => ({
@@ -1746,6 +1794,29 @@ export default function App() {
       {restEarned && !summary && !showLevelUp && (
         <Guard label="يوم الراحة" onClose={() => setRestEarned(null)}>
           <RestDayEarned days={restEarned.days} count={restEarned.count} onClose={() => setRestEarned(null)} />
+        </Guard>
+      )}
+      {/* «المساعد يطلب»: a change the linked assistant asked for, waiting for
+          his «وافق». Only in a build with the link, only once he linked one
+          and allowed it to ask. It waits while another announcement holds
+          the screen — but not for the session: today's weights arrive
+          while he trains. */}
+      {AssistantRequests && (
+        <Guard label="طلب المساعد" onClose={() => setAssistantRequests(null)}>
+          <AssistantRequests
+            busy={!!summary || showLevelUp || showReport || onboarding || showDeloadEnd || packOffer || !!planner
+              || !!restEarned || showStreak || askSkip || !!posterUrl || whatsNewOpen}
+            onApply={applyAssistantRequest}
+            ctx={{
+              plan, planIndex, sessions, active, subs: exerciseSubs, mapping: exerciseMapping, repTarget,
+              config: recoveryCfg, today: streakToday, status: recovery.status, deload, streak,
+              // the weight the app itself would start an exercise on today (lighter in a deload)
+              suggest: (name) => {
+                const stamp = sessionDeloadStamp(recoveryCfg, todayKey(), sessions)
+                return suggestedWeightFor(name, { sessions, mapping: exerciseMapping, transform: stamp ? (w => deloadWeight(w, stamp.pct)) : undefined })
+              },
+            }}
+          />
         </Guard>
       )}
       {onboarding && (

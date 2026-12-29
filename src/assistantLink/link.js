@@ -15,7 +15,17 @@
 //               link last knew it — { id, startedAt, status, endedAt?, sent }
 //               — so its start is reported once and its end once, across a
 //               reload and across a stretch with no network (28 Dec 2026,
-//               at his request: «بدأ التمرين»).
+//               at his request: «بدأ التمرين»). `reqDone` and `reqLater`
+//               are about what the assistant asked to change (below):
+//               the requests he has answered whose answer the server has
+//               not confirmed yet, and the ones he put off.
+//
+// What the assistant asks to change (29 Dec 2026: «ابا دوت يقدر يتحكم
+// بالتطبيق», «كله بموافقتي») comes the other way, and only as a request:
+// the phone fetches the requests waiting for him (pullRequests), the app
+// shows each one and — on «وافق» — applies it with its own handlers, and
+// the phone says how it ended (settleRequest). Nothing an assistant sends
+// is ever applied by this file: it carries requests and answers.
 //   owner       this device's claim on the server, under OWNER_KEY.
 //   revokes     [{ id, key }] under REVOKES_KEY, for the whole device: a
 //               link he ended that the server has not confirmed yet (no
@@ -30,6 +40,8 @@ import { LINK_API } from './config.js'
 import { planSync, mark } from './project.js'
 import { planSnapshot } from './plan.js'
 import { activeReport, sessionKey, startedAt } from './active.js'
+import { applyPrep, PREP_KEY } from './requests.js'
+import { cleanRequest } from '../../server/assistant-link/shape.js'
 
 export const LINK_KEY = 'meran_assistant_link'
 export const REVOKES_KEY = 'meran_assistant_revokes'
@@ -138,7 +150,10 @@ function soon() {
  * starts on the phone whether or not this reaches the server.
  */
 export function noteActive(inputs) {
+  const was = sessionKey(latestActive?.active)
   latestActive = inputs || null
+  // A session began or ended: the watch for requests keeps its pace (closer while he trains).
+  if (was !== sessionKey(latestActive?.active) && reqs.at) watchRequests()
   if (!settleActive()) return
   // On a timer of its own: the pause that gathers a burst of edits must not hold a start back.
   clearTimeout(quickTimer)
@@ -198,6 +213,137 @@ function planToSend() {
     return null
   }
 }
+
+// ── what the assistant asked to change ──────────────────────
+// { enabled, pending: [{ id, data, from, created_at, expires_at }], recent, at }
+// `enabled`: some assistant on this link may file requests. Without one
+// the phone looks only when the app opens; with one, every little while
+// as long as the app is in front of him (more often during a session,
+// which is when «أوزان اليوم» arrives).
+let reqs = { enabled: false, pending: [], recent: [], at: 0 }
+let reqOpen = null      // the request the link page asked to show
+let pollTimer = 0
+const POLL_MS = 25000
+const POLL_SESSION_MS = 10000
+const POLL_IDLE_MS = 5 * 60000   // no assistant may ask yet: a glance now and then, to notice when one may
+
+/** The requests as the server last gave them. */
+export const getRequests = () => reqs
+/** Those still waiting for him — without the ones he has already answered here. */
+export function pendingRequests() {
+  const done = readLink()?.reqDone || {}
+  return reqs.pending.filter(r => !done[r.id])
+}
+export const laterIds = () => readLink()?.reqLater || []
+export const getOpenRequest = () => reqOpen
+/** The link page asks for a request to be shown (or, with nothing, for none). */
+export const openRequest = (id = null) => { reqOpen = id; bump() }
+
+/** «بعدين»: it stays waiting, and is not put in front of him again by itself. */
+export function laterRequest(id) {
+  const link = readLink()
+  if (!link || !id) return
+  if (!(link.reqLater || []).includes(id)) writeLink({ ...link, reqLater: [...(link.reqLater || []), id].slice(-40) })
+  if (reqOpen === id) openRequest(null)
+}
+
+/** Fetches what is waiting for him. Resolves to how it went. */
+export async function pullRequests() {
+  const link = readLink()
+  if (!link) { reqs = { enabled: false, pending: [], recent: [], at: 0 }; return { ok: false, error: 'idle' } }
+  const r = await post('link/requests', { link_id: link.id, device_key: link.key })
+  if (readLink()?.id !== link.id) return { ok: false, error: 'ended' }
+  if (!r.ok) {
+    if (lost(r)) writeLink(null)
+    return { ok: false, error: r.error || 'failed' }
+  }
+  const pending = (Array.isArray(r.pending) ? r.pending : [])
+    .filter(x => x && typeof x.id === 'string' && cleanRequest(x.data))
+    .map(x => ({ id: x.id, data: cleanRequest(x.data), from: typeof x.from === 'string' ? x.from.slice(0, 80) : '', created_at: x.created_at, expires_at: x.expires_at }))
+  reqs = { enabled: r.enabled === true, pending, recent: Array.isArray(r.recent) ? r.recent : [], at: Date.now() }
+  // What is no longer waiting on the server needs no memory here.
+  const live = new Set(pending.map(x => x.id))
+  const now = readLink()
+  const done = Object.fromEntries(Object.entries(now.reqDone || {}).filter(([id]) => live.has(id)))
+  const later = (now.reqLater || []).filter(id => live.has(id))
+  if (Object.keys(done).length !== Object.keys(now.reqDone || {}).length || later.length !== (now.reqLater || []).length) {
+    writeLink({ ...now, reqDone: done, reqLater: later })
+  } else bump()
+  if (reqOpen && !live.has(reqOpen)) reqOpen = null
+  flushSettled()
+  return { ok: true }
+}
+
+/**
+ * How a request ended, said to the server: 'applied' (he approved it and
+ * the app applied it), 'rejected' (he refused it) or 'failed' (it could
+ * not be applied as asked — `reason`, in a few words for the assistant).
+ * Remembered first, so a request he answered with no network is never put
+ * in front of him — or applied — a second time; then sent until the
+ * server has it.
+ */
+export async function settleRequest(id, status, reason = null) {
+  const link = readLink()
+  if (!link || !id) return { ok: false, error: 'idle' }
+  writeLink({
+    ...link,
+    reqDone: { ...(link.reqDone || {}), [id]: { status, ...(reason ? { reason: String(reason).slice(0, 200) } : null), at: Date.now() } },
+    reqLater: (link.reqLater || []).filter(x => x !== id),
+  })
+  if (reqOpen === id) reqOpen = null
+  bump()
+  return flushSettled()
+}
+
+let flushing = false
+async function flushSettled() {
+  if (flushing) return { ok: true, queued: true }
+  flushing = true
+  try {
+    for (const [id, a] of Object.entries(readLink()?.reqDone || {})) {
+      const link = readLink()
+      if (!link) break
+      if (a.told) continue
+      const r = await post('link/requests/settle', { link_id: link.id, device_key: link.key, id, status: a.status, ...(a.reason ? { result: { reason: a.reason } } : null) })
+      if (readLink()?.id !== link.id) break
+      // Told, or no longer waiting there (answered, taken back, lapsed): either way there is nothing more to say.
+      if (r.ok || r.error === 'gone') {
+        const now = readLink()
+        writeLink({ ...now, reqDone: { ...(now.reqDone || {}), [id]: { ...a, told: true } } })
+        reqs = { ...reqs, pending: reqs.pending.filter(x => x.id !== id) }
+        bump()
+      } else if (lost(r)) { writeLink(null); break }
+    }
+  } finally { flushing = false }
+  return { ok: true }
+}
+
+/** Looks again in a while, as long as the app is in front of him: often when an assistant may ask, seldom when none may yet. */
+function watchRequests() {
+  clearTimeout(pollTimer)
+  if (!readLink()) return
+  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+  const every = !reqs.enabled ? POLL_IDLE_MS : sessionKey(latestActive?.active) ? POLL_SESSION_MS : POLL_MS
+  pollTimer = setTimeout(async () => { await pullRequests(); watchRequests() }, every)
+  pollTimer?.unref?.()
+}
+/** Looks now, and keeps looking. The link page calls it while it is open, so a newly allowed assistant is noticed at once. */
+export const lookForRequests = () => pullRequests().then(watchRequests, () => {})
+
+/**
+ * An approved «أوزان اليوم» that is waiting for today's session, written
+ * on a session's exercises as it starts (App.startPlannedWorkout). The
+ * exercises as they are when there is none for today.
+ */
+export function prepFor(exercises, { mapping = {}, today = todayKey() } = {}) {
+  try {
+    const prep = ls.get(PREP_KEY, null)
+    if (!prep || prep.date !== today || !Array.isArray(prep.items)) { if (prep && prep.date !== today) ls.remove(PREP_KEY); return exercises }
+    return applyPrep(exercises, prep.items, { mapping }).exercises
+  } catch { return exercises }
+}
+/** Keeps an approved «أوزان اليوم» for the session he starts today. */
+export const keepPrep = (date, items) => { ls.set(PREP_KEY, { date, items }) }
 
 /** Brings the server's copy up to date. Resolves to how it went. */
 export async function syncNow() {
@@ -312,7 +458,10 @@ export async function endLink() {
   clearTimeout(timer)
   clearTimeout(quickTimer)
   clearTimeout(retryTimer)
+  clearTimeout(pollTimer)
   retries = 0
+  reqs = { enabled: false, pending: [], recent: [], at: 0 }
+  reqOpen = null
   writeRevokes([...readRevokes().filter(x => x.id !== link.id), { id: link.id, key: link.key }])
   writeLink(null)
   const left = await flushRevokes()
@@ -366,14 +515,23 @@ export function startLinkRuntime() {
     if (Date.now() - (link.seenAt || link.createdAt || 0) > HELLO_EVERY) linkStatus()
   }
   // Back in front of him (he returns to the app between sets): what is still owed goes then too.
-  const seen = () => { if (typeof document !== 'undefined' && document.visibilityState === 'visible' && readLink()) { settleActive(); retries = 0; if (latest) syncNow() } }
+  const seen = () => {
+    if (typeof document === 'undefined' || !readLink()) return
+    if (document.visibilityState !== 'visible') { clearTimeout(pollTimer); return }
+    settleActive(); retries = 0
+    if (latest) syncNow()
+    lookForRequests()
+  }
   wake()
-  window.addEventListener('online', wake)
+  lookForRequests()
+  const online = () => { wake(); lookForRequests() }
+  window.addEventListener('online', online)
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', seen)
   return () => {
-    window.removeEventListener('online', wake)
+    clearTimeout(pollTimer)
+    window.removeEventListener('online', online)
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', seen)
   }
 }
 
-export const __resetForTests = () => { latest = null; latestPlan = null; latestActive = null; clearTimeout(retryTimer); clearTimeout(quickTimer); retries = 0; clearTimeout(timer); running = false; again = false; listeners.clear(); version = 0 }
+export const __resetForTests = () => { latest = null; latestPlan = null; latestActive = null; clearTimeout(retryTimer); clearTimeout(quickTimer); clearTimeout(pollTimer); retries = 0; reqs = { enabled: false, pending: [], recent: [], at: 0 }; reqOpen = null; flushing = false; clearTimeout(timer); running = false; again = false; listeners.clear(); version = 0 }

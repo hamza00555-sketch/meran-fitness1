@@ -9,7 +9,14 @@
 -- and, since 28 Dec 2026, of the session he has just started (that it
 -- started, when, and what it holds — then that it ended).
 -- A linked assistant may READ these. Nothing in this file lets an
--- assistant write.
+-- assistant change any of them.
+--
+-- Since 29 Dec 2026 an assistant he allowed to may also FILE A REQUEST
+-- for a change (to his plan, today's weights, his settings): a row in
+-- `requests`, and nothing more. Only the phone — with the link's device
+-- key — can settle a request, and it does so after he approves it in the
+-- app. The assistant's token can make one, read how its own ended, and
+-- take one back; it cannot approve one.
 --
 -- The database is the authority. The web functions that call it hold no
 -- secret: they reach these functions with the project's publishable
@@ -81,6 +88,24 @@ create table if not exists meran_link.active (
   finished   jsonb                         -- the last report that said 'finished', same shape
 );
 
+-- What an assistant asked to have changed, and how it ended. A request
+-- changes nothing by being here: the phone fetches it, he approves or
+-- refuses it in the app, and the phone says which.
+create table if not exists meran_link.requests (
+  id          text primary key,
+  link_id     text not null references meran_link.links(id) on delete cascade,
+  client_id   text not null,                 -- which assistant asked
+  data        jsonb not null,                -- the shared request shape, nothing more
+  status      text not null default 'pending'
+              check (status in ('pending', 'applied', 'rejected', 'failed', 'expired', 'withdrawn')),
+  result      jsonb,                         -- a few words from the phone on how it ended
+  created_at  timestamptz not null default now(),
+  expires_at  timestamptz not null,
+  seen_at     timestamptz,                   -- when the phone first fetched it
+  resolved_at timestamptz
+);
+create index if not exists requests_by_link on meran_link.requests (link_id, created_at desc);
+
 create table if not exists meran_link.pairings (
   code_hash  text primary key,
   link_id    text not null references meran_link.links(id) on delete cascade,
@@ -138,6 +163,7 @@ alter table meran_link.links      enable row level security;
 alter table meran_link.sessions   enable row level security;
 alter table meran_link.plans      enable row level security;
 alter table meran_link.active     enable row level security;
+alter table meran_link.requests   enable row level security;
 alter table meran_link.pairings   enable row level security;
 alter table meran_link.clients    enable row level security;
 alter table meran_link.auth_codes enable row level security;
@@ -213,6 +239,20 @@ language sql stable set search_path = '' as $$
     select 1 from meran_link.links
     where id = p_link and length(coalesce(p_key, '')) >= 32 and device_hash = meran_link.h(p_key)
   )
+$$;
+
+-- May a token with this scope file requests? («changes.propose», granted
+-- on the consent page beside «workouts.read», or not at all.)
+create or replace function meran_link.may_propose(p_scope text) returns boolean
+language sql immutable set search_path = '' as $$
+  select 'changes.propose' = any (string_to_array(coalesce(p_scope, ''), ' '))
+$$;
+
+-- A request nobody answered in time is over.
+create or replace function meran_link.lapse(p_link text) returns void
+language sql set search_path = '' as $$
+  update meran_link.requests set status = 'expired', resolved_at = now()
+  where link_id = p_link and status = 'pending' and expires_at <= now()
 $$;
 
 -- ── the phone's side: it holds the link's device key ─────────────
@@ -418,6 +458,65 @@ begin
   return jsonb_build_object('ok', true);
 end $$;
 
+-- The requests waiting for him, and the last few that ended — for the
+-- phone, which alone may settle one. `enabled`: some assistant on this
+-- link may file requests (so the app knows whether to keep looking).
+create or replace function public.ml_requests_pull(p jsonb) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare v_id text := p->>'link_id';
+begin
+  if not meran_link.owns(v_id, p->>'device_key') then
+    return jsonb_build_object('ok', false, 'error', 'denied');
+  end if;
+  perform meran_link.touch(v_id);
+  perform meran_link.lapse(v_id);
+  update meran_link.requests set seen_at = now() where link_id = v_id and status = 'pending' and seen_at is null;
+  return jsonb_build_object(
+    'ok', true,
+    'enabled', exists (select 1 from meran_link.tokens t
+                       where t.link_id = v_id and t.expires_at > now() and meran_link.may_propose(t.scope)),
+    'pending', coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'id', r.id, 'data', r.data, 'created_at', r.created_at, 'expires_at', r.expires_at,
+               'from', (select g.client_name from meran_link.grants g where g.link_id = r.link_id and g.client_id = r.client_id))
+             order by r.created_at)
+      from meran_link.requests r where r.link_id = v_id and r.status = 'pending'), '[]'::jsonb),
+    'recent', coalesce((
+      select jsonb_agg(jsonb_build_object('id', x.id, 'data', x.data, 'status', x.status, 'result', x.result,
+                                          'created_at', x.created_at, 'resolved_at', x.resolved_at)
+                       order by x.created_at desc)
+      from (select * from meran_link.requests r where r.link_id = v_id and r.status <> 'pending'
+            order by r.created_at desc limit 10) x), '[]'::jsonb)
+  );
+end $$;
+
+-- He approved it and the app applied it ('applied'), he refused it
+-- ('rejected'), or it could not be applied as asked ('failed', with a few
+-- words why). Only a request still waiting can be settled, and only once.
+create or replace function public.ml_request_settle(p jsonb) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_id     text := p->>'link_id';
+  v_status text := p->>'status';
+  v_result jsonb := p->'result';
+begin
+  if not meran_link.owns(v_id, p->>'device_key') then
+    return jsonb_build_object('ok', false, 'error', 'denied');
+  end if;
+  perform meran_link.touch(v_id);
+  if v_status is null or v_status not in ('applied', 'rejected', 'failed')
+     or (v_result is not null and (jsonb_typeof(v_result) <> 'object' or length(v_result::text) > 2000)) then
+    return jsonb_build_object('ok', false, 'error', 'bad_request');
+  end if;
+  perform meran_link.lapse(v_id);
+  update meran_link.requests set status = v_status, result = v_result, resolved_at = now()
+    where id = p->>'id' and link_id = v_id and status = 'pending';
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'gone');
+  end if;
+  return jsonb_build_object('ok', true);
+end $$;
+
 -- ── the assistant's side: OAuth 2.1, public clients, PKCE ────────
 
 create or replace function public.ml_client_register(p jsonb) returns jsonb
@@ -562,7 +661,8 @@ end $$;
 --                  the recent days that have a saved session (to say
 --                  whether a planned workout was done); and the session
 --                  it last reported as started or ended, and when — with
---                  the last one it reported as saved and ended
+--                  the last one it reported as saved and ended; and the
+--                  last few requests this assistant filed, with how each ended
 create or replace function public.ml_read(p jsonb) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -620,6 +720,12 @@ begin
       'active', (select a.data from meran_link.active a where a.link_id = t.link_id),
       'active_updated_at', (select a.updated_at from meran_link.active a where a.link_id = t.link_id),
       'finished', (select a.finished from meran_link.active a where a.link_id = t.link_id),
+      'requests', coalesce((
+        select jsonb_agg(jsonb_build_object('id', x.id, 'data', x.data, 'status', x.status, 'result', x.result,
+                                            'created_at', x.created_at, 'expires_at', x.expires_at, 'resolved_at', x.resolved_at)
+                         order by x.created_at desc)
+        from (select * from meran_link.requests r where r.link_id = t.link_id and r.client_id = t.client_id
+              order by r.created_at desc limit 5) x), '[]'::jsonb),
       'trained', coalesce((
         select jsonb_agg(x.day order by x.day) from (
           select distinct s.day from meran_link.sessions s
@@ -632,6 +738,105 @@ begin
 
   update meran_link.links set last_read_at = now() where id = t.link_id;
   return jsonb_build_object('ok', true, 'scope', t.scope, 'workouts', v_rows, 'more', v_more);
+end $$;
+
+-- An assistant files a request. Its token must carry «changes.propose».
+-- Nothing of his changes: the row waits for the phone.
+create or replace function public.ml_request_new(p jsonb) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  t      meran_link.tokens%rowtype;
+  v_id   text := p->>'id';
+  v_data jsonb := p->'data';
+  v_ttl  integer := least(604800, greatest(600, coalesce((p->>'ttl')::integer, 86400)));
+  v_exp  timestamptz;
+begin
+  select * into t from meran_link.tokens
+    where hash = meran_link.h(p->>'access_token') and kind = 'access' and expires_at > now();
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'invalid_token');
+  end if;
+  if meran_link.stale(t.link_id) then
+    delete from meran_link.links where id = t.link_id;
+    return jsonb_build_object('ok', false, 'error', 'invalid_token');
+  end if;
+  update meran_link.grants set last_used_at = now() where link_id = t.link_id and client_id = t.client_id;
+  if not meran_link.may_propose(t.scope) then
+    return jsonb_build_object('ok', false, 'error', 'insufficient_scope');
+  end if;
+  if v_id is null or v_id !~ '^[A-Za-z0-9_-]{8,40}$'
+     or jsonb_typeof(v_data) is distinct from 'object' or length(v_data::text) > 30000 then
+    return jsonb_build_object('ok', false, 'error', 'bad_request');
+  end if;
+  perform meran_link.lapse(t.link_id);
+  -- He is asked about a few things at a time, not buried.
+  if (select count(*) from meran_link.requests where link_id = t.link_id and status = 'pending') >= 10 then
+    return jsonb_build_object('ok', false, 'error', 'full');
+  end if;
+  if not meran_link.hit('propose', 120, 3600) then
+    return jsonb_build_object('ok', false, 'error', 'busy');
+  end if;
+  v_exp := now() + make_interval(secs => v_ttl);
+  insert into meran_link.requests (id, link_id, client_id, data, expires_at)
+    values (v_id, t.link_id, t.client_id, v_data, v_exp);
+  -- Old answers do not pile up: the last sixty a link are kept.
+  delete from meran_link.requests r
+    where r.link_id = t.link_id and r.status <> 'pending'
+      and r.id not in (select q.id from meran_link.requests q where q.link_id = t.link_id order by q.created_at desc limit 60);
+  return jsonb_build_object('ok', true, 'id', v_id, 'expires_at', v_exp);
+exception when unique_violation then
+  return jsonb_build_object('ok', false, 'error', 'bad_request');
+end $$;
+
+-- The requests this assistant filed on its link, newest first, and how each ended.
+create or replace function public.ml_request_list(p jsonb) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  t       meran_link.tokens%rowtype;
+  v_limit integer := least(30, greatest(1, coalesce((p->>'limit')::integer, 10)));
+begin
+  select * into t from meran_link.tokens
+    where hash = meran_link.h(p->>'access_token') and kind = 'access' and expires_at > now();
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'invalid_token');
+  end if;
+  if meran_link.stale(t.link_id) then
+    delete from meran_link.links where id = t.link_id;
+    return jsonb_build_object('ok', false, 'error', 'invalid_token');
+  end if;
+  update meran_link.grants set last_used_at = now() where link_id = t.link_id and client_id = t.client_id;
+  perform meran_link.lapse(t.link_id);
+  return jsonb_build_object(
+    'ok', true, 'scope', t.scope,
+    'requests', coalesce((
+      select jsonb_agg(jsonb_build_object('id', x.id, 'data', x.data, 'status', x.status, 'result', x.result,
+                                          'created_at', x.created_at, 'expires_at', x.expires_at, 'resolved_at', x.resolved_at)
+                       order by x.created_at desc)
+      from (select * from meran_link.requests r where r.link_id = t.link_id and r.client_id = t.client_id
+            order by r.created_at desc limit v_limit) x), '[]'::jsonb)
+  );
+end $$;
+
+-- An assistant takes back a request of its own that is still waiting.
+create or replace function public.ml_request_withdraw(p jsonb) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare t meran_link.tokens%rowtype;
+begin
+  select * into t from meran_link.tokens
+    where hash = meran_link.h(p->>'access_token') and kind = 'access' and expires_at > now();
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'invalid_token');
+  end if;
+  if not meran_link.may_propose(t.scope) then
+    return jsonb_build_object('ok', false, 'error', 'insufficient_scope');
+  end if;
+  perform meran_link.lapse(t.link_id);
+  update meran_link.requests set status = 'withdrawn', resolved_at = now()
+    where id = p->>'id' and link_id = t.link_id and client_id = t.client_id and status = 'pending';
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'gone');
+  end if;
+  return jsonb_build_object('ok', true);
 end $$;
 
 create or replace function public.ml_keepalive(p jsonb default '{}'::jsonb) returns jsonb
@@ -649,7 +854,8 @@ begin
   foreach f in array array[
     'ml_link_start', 'ml_pair_code', 'ml_sync', 'ml_status', 'ml_revoke',
     'ml_client_register', 'ml_client_get', 'ml_authorize', 'ml_token', 'ml_refresh',
-    'ml_read', 'ml_keepalive'
+    'ml_read', 'ml_keepalive',
+    'ml_requests_pull', 'ml_request_settle', 'ml_request_new', 'ml_request_list', 'ml_request_withdraw'
   ] loop
     execute format('revoke all on function public.%I(jsonb) from public', f);
     if exists (select 1 from pg_roles where rolname = 'anon') then

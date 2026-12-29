@@ -32,7 +32,7 @@ globalThis.localStorage = {
 
 const { cleanPlan, PLAN_KEYS, NOT_RECORDED, answerWorkout, SHARED_KEYS } = await import('../server/assistant-link/shape.js')
 const { appDay, todayPlan, upcomingSchedule, standing } = await import('../server/assistant-link/plan.js')
-const { TOOLS, SCOPE, MODERN } = await import('../server/assistant-link/mcp.js')
+const { TOOLS, SCOPE, MODERN, REQUEST_TOOLS } = await import('../server/assistant-link/mcp.js')
 const { SCHEMA_URL } = await import('../scripts/assistant-link-pglite.mjs')
 const { planSnapshot, PLAN_DAYS_AHEAD } = await import('../src/assistantLink/plan.js')
 const { addDays } = await import('../src/recovery.js')
@@ -376,8 +376,9 @@ test('the tools: the two he linked with are as they were, the plan\'s two are ad
       required: ['since'], additionalProperties: false,
     },
   }
-  assert.deepEqual(TOOLS.map(x => x.name), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule', 'get_active_workout'])
-  for (const x of TOOLS) {
+  const reads = TOOLS.filter(x => !REQUEST_TOOLS.includes(x.name) && x.name !== 'list_change_requests')
+  assert.deepEqual(reads.map(x => x.name), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule', 'get_active_workout'])
+  for (const x of reads) {
     if (was[x.name]) assert.deepEqual(x.inputSchema, was[x.name], `${x.name} takes what it took`)
     assert.deepEqual(x.annotations, { title: x.title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false })
     assert.deepEqual(x.securitySchemes, [{ type: 'oauth2', scopes: ['workouts.read'] }], 'the scope he granted, and no new one')
@@ -486,7 +487,7 @@ test('a client that still holds only the two tools it linked with reads today\'s
 
   // No plan from the phone yet: the session is answered as ever, and the plan says it is not known — and why.
   const before = await latest()
-  assert.deepEqual(Object.keys(before), ['workouts', 'count', 'today_plan', 'upcoming_schedule', 'active_workout'], 'what it had, first and unchanged; then the plan')
+  assert.deepEqual(Object.keys(before), ['workouts', 'count', 'today_plan', 'upcoming_schedule', 'active_workout', 'change_requests'], 'what it had, first and unchanged; then the plan')
   assert.deepEqual([before.workouts, before.count], [[workout], 1])
   assert.deepEqual([before.today_plan.date, before.today_plan.kind, before.today_plan.done, before.today_plan.workout, before.today_plan.plan_status, before.today_plan.plan_synced_at],
     [D0, null, null, null, 'unknown', null])
@@ -544,10 +545,10 @@ test('a client that still holds only the two tools it linked with reads today\'s
 
   // list_workouts_since is as it was; the tools are still four, read-only, one scope; and nothing here writes.
   assert.deepEqual(Object.keys((await t.tool(c.access, 'list_workouts_since', { since: '2026-12-01' })).out), ['workouts', 'count', 'has_more'])
-  assert.deepEqual(TOOLS.map(x => x.name), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule', 'get_active_workout'])
+  assert.deepEqual(TOOLS.map(x => x.name).slice(0, 5), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule', 'get_active_workout'])
   assert.deepEqual(TOOLS[0].inputSchema, { type: 'object', properties: {}, additionalProperties: false })
   assert.deepEqual(TOOLS[0].outputSchema.required, ['workouts', 'count'], 'a client holding the old schema is still satisfied')
-  assert.deepEqual(Object.keys(TOOLS[0].outputSchema.properties), ['workouts', 'count', 'today_plan', 'upcoming_schedule', 'active_workout'])
+  assert.deepEqual(Object.keys(TOOLS[0].outputSchema.properties), ['workouts', 'count', 'today_plan', 'upcoming_schedule', 'active_workout', 'change_requests'])
   const rows = (await t.store.db.query('select (select count(*)::int from meran_link.sessions) as sessions, (select count(*)::int from meran_link.plans) as plans')).rows[0]
   assert.deepEqual(rows, { sessions: 2, plans: 1 }, 'reading changed nothing that is stored')
 
@@ -663,7 +664,7 @@ test('a link made before the plan could be read keeps working through the upgrad
   assert.deepEqual(await rowsOf(), before, 'the upgrade touched no link, no session, no grant, no token and not the owner')
 
   // The same access token — no new pairing code, no new sign-in — reads all four tools.
-  assert.deepEqual(await toolNames(t, c.access), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule', 'get_active_workout'])
+  assert.deepEqual((await toolNames(t, c.access)).slice(0, 5), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule', 'get_active_workout'])
   const first = await t.tool(c.access, 'get_today_plan')
   assert.deepEqual([first.out.kind, first.out.plan_status], [null, 'unknown'])
   assert.match(first.out.note, /has not sent its plan yet/)

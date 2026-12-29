@@ -32,6 +32,8 @@ const STYLE = `
   button:disabled { opacity: .5; cursor: default; }
   .err { color: #FF7A7A; font-size: 15px; min-height: 24px; }
   .fine { font-size: 13px; color: #8A939B; }
+  .pick { display: flex; align-items: center; gap: 10px; font-size: 15px; color: #F2F4F5; }
+  .pick input { width: 22px; height: 22px; accent-color: #43D17A; }
 `
 
 const page = ({ title, body, nonce, script = '' }) => `<!doctype html>
@@ -59,12 +61,12 @@ export function errorPage({ nonce, message }) {
 }
 
 /** The consent form. `params` are the OAuth request's own, sent back untouched with the answer. */
-export function consentPage({ nonce, clientName, params, action }) {
+export function consentPage({ nonce, clientName, params, action, wantsPropose = false }) {
   const who = clientName ? esc(clientName) : 'المساعد'
   const script = `
     const P = ${JSON.stringify(params).replace(/</g, '\\u003c')};
     const $ = (id) => document.getElementById(id);
-    const code = $('code'), err = $('err'), go = $('go'), no = $('no');
+    const code = $('code'), err = $('err'), go = $('go'), no = $('no'), propose = $('propose');
     const digits = (s) => s.replace(/[\\u0660-\\u0669]/g, (d) => d.charCodeAt(0) - 0x660).replace(/[\\u06F0-\\u06F9]/g, (d) => d.charCodeAt(0) - 0x6F0).replace(/\\D/g, '');
     code.addEventListener('input', () => {
       const d = digits(code.value).slice(0, 9);
@@ -78,7 +80,7 @@ export function consentPage({ nonce, clientName, params, action }) {
       try {
         const res = await fetch(${JSON.stringify(action)}, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...P, decision, pair_code: pair }),
+          body: JSON.stringify({ ...P, decision, pair_code: pair, allow_propose: !!(propose && propose.checked) }),
         });
         const out = await res.json().catch(() => ({}));
         if (out.redirect) { location.assign(out.redirect); return; }
@@ -101,14 +103,19 @@ export function consentPage({ nonce, clientName, params, action }) {
         <p><b>قراءة فقط.</b> يشوف:</p>
         <ul><li>تاريخ الحصة</li><li>أسماء التمارين</li><li>الأوزان (كجم)</li><li>الجولات والعدّات</li><li>خطتك: تمرين اليوم أو راحة، والجدول الجاي، وتمارينه بمجموعاتها وعدّاتها</li><li>بداية تمرينك: إنك بدأت ومتى، وتمارين الحصة، ولما تخلص</li></ul>
         <p class="fine">ما يقدر يعدّل ولا يحذف، وتقدر تلغي الربط من مران أي وقت.</p>
-      </div>
+      </div>${wantsPropose ? `
+      <div class="card">
+        <label class="pick"><input id="propose" type="checkbox" checked> <b>ويقترح تغييرات</b></label>
+        <p>يطلب تعديل خطتك، أوزان حصة اليوم، وإعداداتك (العدّات، أيام الأسبوع، الديلود).</p>
+        <p class="fine"><b>ما ينطبق شي إلا لما توافق عليه في مران.</b> كل طلب يطلع لك في التطبيق وتوافق أو ترفض. وما يقدر يطلب شي على سجلك المحفوظ. شيل العلامة لو تبيه يقرأ بس.</p>
+      </div>` : ''}
       <form id="f" class="card" autocomplete="off">
         <label for="code">رمز الربط من مران</label>
         <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="000 000 000" maxlength="11" aria-describedby="hint err" autofocus>
         <p class="fine" id="hint">تلقاه في مران: الإعدادات ← الخصوصية ← ربط المساعد ← «اعرض رمز الربط».</p>
         <p class="fine">اكتبه بس لو أنت اللي بدأت الربط من حسابك الحين. لو أحد أرسل لك هالصفحة، اقفلها.</p>
         <p class="err" id="err" role="alert"></p>
-        <button class="go" id="go" type="submit">اسمح بالقراءة</button>
+        <button class="go" id="go" type="submit">${wantsPropose ? 'اسمح' : 'اسمح بالقراءة'}</button>
         <button class="no" id="no" type="button">ارفض</button>
       </form>`,
   })

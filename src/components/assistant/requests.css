@@ -1,0 +1,13 @@
+/* «المساعد يطلب» — the request sheet (AssistantRequests.jsx). */
+.ar { display: grid; gap: var(--space-3, 12px); }
+.ar-kind { margin: 0; font-size: var(--t-title, 20px); font-weight: 700; color: var(--ink); }
+.ar-note { margin: 0; display: grid; gap: 4px; padding: 10px 12px; border-radius: var(--r-md, 12px); background: var(--surface-3); }
+.ar-note figcaption { font-size: var(--t-label, 13px); color: var(--ink-3, #8A939B); }
+.ar-note blockquote { margin: 0; font-size: var(--t-body, 15px); line-height: 1.7; color: var(--ink-2); overflow-wrap: anywhere; }
+.ar-lines { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.ar-lines li { display: grid; gap: 2px; padding: 10px 12px; border-radius: var(--r-md, 12px); box-shadow: inset 0 0 0 1px var(--hairline); }
+.ar-lines b { font-weight: 600; color: var(--ink); font-size: var(--t-body, 15px); overflow-wrap: anywhere; }
+.ar-lines span { color: var(--ink-2); font-size: var(--t-body, 15px); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ar-lines li.ar-same { opacity: 0.6; }
+.ar-banner { margin: 0; }
+.ar-fine { margin: 0; font-size: var(--t-label, 13px); color: var(--ink-3, #8A939B); }

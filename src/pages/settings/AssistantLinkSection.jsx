@@ -12,6 +12,11 @@
 //
 // The page reads the link from src/assistantLink/link.js and changes it
 // only through it. It never shows or copies the link's key.
+//
+// 29 Dec 2026 («ابا دوت يقدر يتحكم بالتطبيق», «كله بموافقتي»): linked, it
+// also lists what the assistant has asked to change — each request opens
+// the sheet where he approves or refuses it (components/assistant). The
+// list is there only when an assistant was allowed to ask, or has asked.
 
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { ListGroup, ListRow, Button, ConfirmSheet, Banner, Num } from '../../components/kit/index.jsx'
@@ -19,7 +24,9 @@ import { ShieldCheck, Copy, Check, Warning, Info, WifiSlash, Trash, LockSimple, 
 import { CheckList, CheckRow, Ar } from './parts.jsx'
 import {
   subscribe, getVersion, readLink, readRevokes, startLink, endLink, newPairCode, linkStatus, linkAvailable, syncNow,
+  getRequests, pendingRequests, lookForRequests, openRequest,
 } from '../../assistantLink/link.js'
+import { requestLabel } from '../../assistantLink/requests.js'
 
 /** «مربوط» / «مو مربوط», for the row that opens this page. */
 export function useAssistantLinked() {
@@ -37,6 +44,9 @@ const when = (t) => {
   return d.toLocaleDateString('ar-SA-u-ca-gregory-nu-latn', { day: 'numeric', month: 'long' })
 }
 const spaced = (code) => String(code || '').replace(/(\d{3})(?=\d)/g, '$1 ')
+
+// How a request the assistant filed ended, in a word.
+const DONE_WORDS = { applied: 'انطبق', rejected: 'رفضته', failed: 'ما انطبق', expired: 'انتهى وقته', withdrawn: 'سحبه' }
 
 const START_ERRORS = {
   not_configured: 'الربط مو مفعّل على سيرفر مران للحين.',
@@ -86,7 +96,8 @@ export function AssistantLinkSection({ sessions = [] }) {
   useEffect(() => {
     if (!linkId) { setStatus(null); setPair(null); return undefined }
     let on = true
-    const load = () => linkStatus().then(r => { if (on && r.ok) setStatus(r) })
+    // With what the server holds, what the assistant has asked — so one he has just allowed to ask is noticed here.
+    const load = () => { linkStatus().then(r => { if (on && r.ok) setStatus(r) }); lookForRequests() }
     load()
     const t = setInterval(load, 8000)
     return () => { on = false; clearInterval(t) }
@@ -145,6 +156,10 @@ export function AssistantLinkSection({ sessions = [] }) {
           <ListRow leading={ShieldCheck} title="بداية تمرينك" subtitle="لما تضغط «ابدأ التمرين»: إنك بدأت ومتى، وتمارين الحصة، ولما تخلص" />
         </ListGroup>
 
+        <ListGroup header="ولو سمحت له وقت الربط" footer="كل طلب يطلع لك هنا في مران، وما ينطبق شي إلا لما توافق عليه. وما يقدر يطلب شي على سجلك المحفوظ.">
+          <ListRow leading={LockSimple} title="يقترح تغييرات" subtitle="على خطتك، وأوزان حصة اليوم، وإعداداتك (العدّات، أيام الأسبوع، الديلود)" />
+        </ListGroup>
+
         <CheckList header="من أي حصة؟">
           <CheckRow title="الحصص الجديدة بس" subtitle="من تمرين اليوم وطالع" checked={!history} onClick={() => setHistory(false)} />
           <CheckRow title="مع سجلي القديم كله" subtitle={<Ar>{`${sessions.length} حصة محفوظة`}</Ar>} checked={history} onClick={() => setHistory(true)} />
@@ -171,6 +186,9 @@ export function AssistantLinkSection({ sessions = [] }) {
   }
 
   // ── Linked ──
+  const asks = getRequests()
+  const waiting2 = pendingRequests()
+  const recent = asks.recent || []
   const assistants = status?.assistants || []
   const left = pair ? Math.max(0, Math.ceil((pair.expiresAt - Date.now()) / 60000)) : 0
   const count = status?.sessions ?? link.count ?? 0
@@ -192,6 +210,19 @@ export function AssistantLinkSection({ sessions = [] }) {
         <ListRow title="آخر تحديث" trailing={<Ar>{when(link.lastSyncAt) || '—'}</Ar>} />
         <ListRow title="آخر قراءة للمساعد" trailing={<Ar>{when(status?.last_read_at) || 'ما قرأ للحين'}</Ar>} />
       </ListGroup>
+
+      {(asks.enabled || waiting2.length > 0 || recent.length > 0) && (
+        <ListGroup header="طلبات المساعد" footer="كل تغيير يطلبه المساعد ينتظر موافقتك، وما ينطبق شي بدونها.">
+          {waiting2.length === 0 && <ListRow title="ما فيه طلبات تنتظرك" />}
+          {waiting2.map(r => (
+            <ListRow key={r.id} leading={LockSimple} title={requestLabel(r.data)} subtitle={<Ar>{`${r.from || 'المساعد'} · ${when(r.created_at) || ''}`}</Ar>}
+              chevron onClick={() => openRequest(r.id)} className="st-accent" />
+          ))}
+          {recent.slice(0, 4).map(r => (
+            <ListRow key={r.id} title={requestLabel(r.data)} trailing={DONE_WORDS[r.status] || ''} subtitle={<Ar>{when(r.resolved_at) || ''}</Ar>} />
+          ))}
+        </ListGroup>
+      )}
 
       <ListGroup header="اربط مساعدك"
         footer={<Ar>{'من الكمبيوتر، أضف مران في ChatGPT كـ Custom MCP server بهالعنوان ونوع الدخول OAuth. تفتح لك صفحة مران: اكتب الرمز فيها. لا ترسل الرمز في الشات.'}</Ar>}>

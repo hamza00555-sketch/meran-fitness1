@@ -38,7 +38,7 @@ const mem = {}
 let authUrl = null
 const provider = {
   get redirectUrl() { return CALLBACK },
-  get clientMetadata() { return { client_name: 'MCP SDK client (interop check)', redirect_uris: [CALLBACK], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none', scope: 'workouts.read' } },
+  get clientMetadata() { return { client_name: 'MCP SDK client (interop check)', redirect_uris: [CALLBACK], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none', scope: 'workouts.read changes.propose' } },
   state: () => 'sdk-state-1',
   clientInformation: () => mem.client,
   saveClientInformation: (c) => { mem.client = c },
@@ -74,7 +74,8 @@ ok('the authorization endpoint is Meran\'s own page', authUrl.origin + authUrl.p
 const page = await fetch(authUrl)
 ok('the consent page opens for that request', page.status === 200 && (await page.text()).includes('رمز الربط'))
 const pair = await post('link/pair', phone)
-const ans = await post('authorize', { ...q, decision: 'allow', pair_code: pair.code })
+ok('the library asks for the scopes the server names: reading, and asking for changes', String(q.scope || '').split(' ').sort().join() === 'changes.propose,workouts.read', q.scope)
+const ans = await post('authorize', { ...q, decision: 'allow', pair_code: pair.code, allow_propose: true })   // «يقترح تغييرات» left ticked
 const back = new URL(ans.redirect)
 ok('the answer goes back to the library\'s callback with code, state and iss', back.href.startsWith(CALLBACK) && !!back.searchParams.get('code') && back.searchParams.get('state') === 'sdk-state-1' && back.searchParams.get('iss') === dev.origin, back.href.replace(/code=[^&]+/, 'code=…'))
 
@@ -89,7 +90,10 @@ try {
   const info = client.getServerVersion?.()
   ok('the server introduces itself', info?.name === 'meran-workouts', JSON.stringify(info))
   const tools = await client.listTools()
-  ok('tools/list: the five read-only tools, schemas accepted by the library', tools.tools.map(t => t.name).join() === 'get_latest_workout,list_workouts_since,get_today_plan,get_upcoming_schedule,get_active_workout' && tools.tools.every(t => t.annotations?.readOnlyHint === true))
+  const FILES = ['propose_plan_edit', 'propose_new_plan', 'propose_today_weights', 'propose_settings', 'withdraw_change_request']
+  ok('tools/list: eleven tools — reads marked as reads, the ones that file a request not — schemas accepted by the library',
+    tools.tools.map(t => t.name).join() === 'get_latest_workout,list_workouts_since,get_today_plan,get_upcoming_schedule,get_active_workout,propose_plan_edit,propose_new_plan,propose_today_weights,propose_settings,list_change_requests,withdraw_change_request'
+    && tools.tools.every(t => t.annotations?.readOnlyHint === !FILES.includes(t.name) && t.annotations.destructiveHint === false), tools.tools.map(t => t.name).join())
   const latest = await client.callTool({ name: 'get_latest_workout', arguments: {} })
   ok('get_latest_workout: the session, and it passes the tool\'s own output schema', latest.structuredContent?.workouts?.[0]?.date === '2026-12-21' && latest.structuredContent.workouts[0].exercises[0].sets[0].unit === 'kg', JSON.stringify(latest.structuredContent))
   ok('get_latest_workout: energy, difficulty and notes are there and null', ['energy_before', 'energy_after', 'difficulty', 'notes'].every(k => latest.structuredContent?.workouts?.[0]?.[k] === null))
@@ -141,6 +145,31 @@ try {
   await post('link/sync', { ...phone, active: { v: 1, id: 'sess-2', started_at: new Date().toISOString(), status: 'cancelled', ended_at: new Date().toISOString() } })
   const droppedAfter = await client.callTool({ name: 'get_latest_workout', arguments: {} }).catch(e => ({ thrown: String(e) }))
   ok('a dropped session after it: cancelled, and last_finished unchanged — against the schema', droppedAfter.isError !== true && droppedAfter.structuredContent?.active_workout?.status === 'cancelled' && droppedAfter.structuredContent.active_workout.last_finished?.session_id === 'sess-1', JSON.stringify(droppedAfter.structuredContent?.active_workout).slice(0, 300))
+  // «المساعد يطلب»: filing, reading back, the phone's answer, taking one back — each against the tools' own schemas.
+  const none0 = await client.callTool({ name: 'list_change_requests', arguments: {} }).catch(e => ({ thrown: String(e) }))
+  ok('list_change_requests with none filed: empty, and it may ask', none0.isError !== true && none0.structuredContent?.count === 0 && none0.structuredContent.can_propose === true, JSON.stringify(none0).slice(0, 200))
+  const filed = await client.callTool({ name: 'propose_plan_edit', arguments: { note: 'نزيد مجموعة', changes: [{ op: 'set_sets', day: 'Pull A', exercise: 'Lat Pulldown', sets: 5 }, { op: 'swap', day: 'Pull A', exercise: 'Plank', to: 'Hanging Leg Raise' }] } }).catch(e => ({ thrown: String(e) }))
+  ok('propose_plan_edit: filed as pending, told it waits for his approval — and its schema holds', filed.isError !== true && filed.structuredContent?.request?.status === 'pending' && filed.structuredContent.request.asked.changes.length === 2 && /waiting for the user's approval/.test(filed.structuredContent.message), JSON.stringify(filed).slice(0, 300))
+  const plan = await client.callTool({ name: 'propose_new_plan', arguments: { plan: { name: 'Upper Lower', days: [{ name: 'Upper', exercises: [{ name: 'Bench Press', sets: 4, reps_min: 6, reps_max: 8 }] }, { name: 'Lower', exercises: [{ name: 'Leg Press' }] }] } } }).catch(e => ({ thrown: String(e) }))
+  const weights = await client.callTool({ name: 'propose_today_weights', arguments: { exercises: [{ name: 'Lat Pulldown', weight: 62.5, reps: 10 }] } }).catch(e => ({ thrown: String(e) }))
+  const sett = await client.callTool({ name: 'propose_settings', arguments: { rep_target: { min: 8, max: 12 }, deload: { action: 'start', days: 7, percent: 40 }, skip_today: true } }).catch(e => ({ thrown: String(e) }))
+  ok('propose_new_plan, propose_today_weights, propose_settings: each filed, each answer passes its schema', [plan, weights, sett].every(x => x.isError !== true && x.structuredContent?.request?.status === 'pending')
+    && weights.structuredContent.request.asked.date === day(0) && sett.structuredContent.request.asked.skip_day === true, JSON.stringify([plan, weights, sett]).slice(0, 400))
+  const badAsk = await client.callTool({ name: 'propose_plan_edit', arguments: { changes: [{ op: 'set_sets', day: 'Pull A', exercise: 'Lat Pulldown', sets: 60 }] } }).catch(e => ({ thrown: String(e) }))
+  ok('a request out of bounds is an error the model can read (or the library refuses it by the input schema)', badAsk.isError === true || !!badAsk.thrown, JSON.stringify(badAsk).slice(0, 200))
+  const pulled = await post('link/requests', phone)
+  ok('the phone fetches the four that wait', pulled.status === 200 && pulled.enabled === true && pulled.pending.length === 4, JSON.stringify(pulled).slice(0, 200))
+  await post('link/requests/settle', { ...phone, id: filed.structuredContent.request.id, status: 'applied' })
+  await post('link/requests/settle', { ...phone, id: plan.structuredContent.request.id, status: 'rejected' })
+  await post('link/requests/settle', { ...phone, id: weights.structuredContent.request.id, status: 'failed', result: { reason: 'None of those exercises is in today\'s session.' } })
+  const taken = await client.callTool({ name: 'withdraw_change_request', arguments: { id: sett.structuredContent.request.id } }).catch(e => ({ thrown: String(e) }))
+  ok('withdraw_change_request: the one still waiting is taken back', taken.isError !== true && taken.structuredContent?.withdrawn === true)
+  const listed = await client.callTool({ name: 'list_change_requests', arguments: { limit: 10 } }).catch(e => ({ thrown: String(e) }))
+  ok('list_change_requests: applied, rejected, failed with its reason, withdrawn — against its schema',
+    listed.isError !== true && listed.structuredContent?.requests.map(r => r.status).sort().join() === 'applied,failed,rejected,withdrawn'
+    && listed.structuredContent.requests.find(r => r.status === 'failed').reason === 'None of those exercises is in today\'s session.' && listed.structuredContent.pending === 0, JSON.stringify(listed).slice(0, 400))
+  const viaLatest = await client.callTool({ name: 'get_latest_workout', arguments: {} }).catch(e => ({ thrown: String(e) }))
+  ok('get_latest_workout: change_requests beside the rest, and its schema holds', viaLatest.isError !== true && viaLatest.structuredContent?.change_requests?.count === 4 && viaLatest.structuredContent.change_requests.can_propose === true, JSON.stringify(viaLatest.structuredContent?.change_requests).slice(0, 300))
   const tooMany = await client.callTool({ name: 'get_upcoming_schedule', arguments: { days: 60 } }).catch(e => ({ thrown: String(e) }))
   ok('a number of days out of range is an error the model can read', tooMany.isError === true || !!tooMany.thrown, JSON.stringify(tooMany).slice(0, 160))
   const since = await client.callTool({ name: 'list_workouts_since', arguments: { since: '2026-12-01', limit: 10 } })

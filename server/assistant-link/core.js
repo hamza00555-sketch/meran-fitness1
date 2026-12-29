@@ -11,6 +11,8 @@
 //     POST link/sync     the saved sessions, the plan and a started session, one way: phone → here
 //     POST link/status   what is stored, who is linked, last read
 //     POST link/revoke   end it: the copy and every grant go
+//     POST link/requests          what an assistant asked to change, waiting for him
+//     POST link/requests/settle   he approved it and it was applied, he refused it, or it could not be applied
 //
 //   the assistant (OAuth 2.1, public client, PKCE S256)
 //     GET  /.well-known/oauth-protected-resource      (prm)
@@ -18,7 +20,7 @@
 //     POST register      dynamic client registration
 //     GET  authorize     the consent page; POST: the answer
 //     POST token         code → tokens; refresh
-//     POST /mcp          the read-only tools (mcp.js)
+//     POST /mcp          the tools (mcp.js): reading, and filing requests for a change
 //
 // The database is the authority (schema.sql): every `rpc` below hands the
 // caller's own secret to a function that checks it. This file holds no
@@ -26,11 +28,13 @@
 //
 // What an assistant can do here, in full: read the linked phone's saved
 // sessions and its plan in the shared shape (shape.js). There is no write
-// path for it.
+// path for it — and, when he allowed it at sign-in, file a request for a
+// change, which changes nothing until the phone settles it on his approval.
 
 import { randomBytes, randomInt } from 'node:crypto'
-import { cleanWorkout, cleanPlan, cleanActive } from './shape.js'
+import { cleanWorkout, cleanPlan, cleanActive, cleanOutcome } from './shape.js'
 import { handleMcp, SCOPE } from './mcp.js'
+import { PROPOSE_SCOPE, scopeHas } from './requests.js'
 import { consentPage, errorPage } from './authorize-page.js'
 
 export const ACCESS_TTL = 3600                 // an hour
@@ -38,6 +42,10 @@ export const REFRESH_TTL = 90 * 24 * 3600      // ninety days, renewed at each r
 export const PAIR_TTL = 600                    // ten minutes to type the code
 export const CODE_TTL = 120
 export const PLAN_MAX_BYTES = 150000           // today and two weeks of days are a tenth of this
+// What a link may be granted: reading (always), and — only when the
+// assistant asks for it and he leaves it allowed on the consent page —
+// filing requests for changes he then approves in the app.
+export const SCOPES = [SCOPE, PROPOSE_SCOPE]
 
 // Where an authorization code may be sent: ChatGPT's own callbacks, and
 // nothing else unless the deployment adds to it (tests do).
@@ -105,9 +113,9 @@ export function createLinkServer({ origin, rpc, extraRedirects = [], now = () =>
   const prm = () => ({
     resource: mcpUrl,
     authorization_servers: [base],
-    scopes_supported: [SCOPE],
+    scopes_supported: SCOPES,
     bearer_methods_supported: ['header'],
-    resource_name: 'Meran — workout log (read-only)',
+    resource_name: 'Meran — workout log',
   })
   const asm = {
     issuer: base,
@@ -119,13 +127,13 @@ export function createLinkServer({ origin, rpc, extraRedirects = [], now = () =>
     grant_types_supported: ['authorization_code', 'refresh_token'],
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none'],
-    scopes_supported: [SCOPE],
+    scopes_supported: SCOPES,
     authorization_response_iss_parameter_supported: true,
     client_id_metadata_document_supported: false,
   }
 
   const challenge = (error) => ({
-    'WWW-Authenticate': `Bearer resource_metadata="${prmUrl}", scope="${SCOPE}"${error ? `, error="${error}"` : ''}`,
+    'WWW-Authenticate': `Bearer resource_metadata="${prmUrl}", scope="${SCOPES.join(' ')}"${error ? `, error="${error}"` : ''}`,
   })
 
   // ── the phone ──
@@ -182,6 +190,19 @@ export function createLinkServer({ origin, rpc, extraRedirects = [], now = () =>
       const r = await rpc('ml_revoke', { link_id: id, device_key: key })
       return r.ok ? json(200, { ok: true }) : fail(r)
     }
+    // What an assistant asked to change. Only this phone — the link's
+    // device key — sees the requests whole and says how each ended.
+    if (route === 'link/requests') {
+      const r = await rpc('ml_requests_pull', { link_id: id, device_key: key })
+      return r.ok ? json(200, { ok: true, enabled: r.enabled === true, pending: r.pending || [], recent: r.recent || [] }) : fail(r)
+    }
+    if (route === 'link/requests/settle') {
+      const status = str(body.status, 20)
+      if (!['applied', 'rejected', 'failed'].includes(status)) return json(400, { error: 'bad_request' })
+      const result = cleanOutcome(body.result)
+      const r = await rpc('ml_request_settle', { link_id: id, device_key: key, id: str(String(body.id ?? ''), 64), status, ...(result ? { result } : null) })
+      return r.ok ? json(200, { ok: true }) : fail(r)
+    }
     return json(404, { error: 'not_found' })
   }
 
@@ -208,7 +229,7 @@ export function createLinkServer({ origin, rpc, extraRedirects = [], now = () =>
       token_endpoint_auth_method: 'none',
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
-      scope: SCOPE,
+      scope: SCOPES.join(' '),
     })
   }
 
@@ -233,7 +254,7 @@ export function createLinkServer({ origin, rpc, extraRedirects = [], now = () =>
     if (params.response_type !== 'code') error = 'unsupported_response_type'
     else if (params.code_challenge_method !== 'S256' || !/^[A-Za-z0-9_-]{43,128}$/.test(params.code_challenge)) error = 'invalid_request'
     else if (params.resource && !resources.has(params.resource)) error = 'invalid_target'
-    else if (params.scope && !params.scope.split(/\s+/).every(s => s === SCOPE)) error = 'invalid_scope'
+    else if (params.scope && !params.scope.split(/\s+/).filter(Boolean).every(s => SCOPES.includes(s))) error = 'invalid_scope'
     return { trusted: true, params, error, clientName: c.name }
   }
   const backWith = (params, extra) => withParams(params.redirect_uri, { ...extra, state: params.state, iss: base })
@@ -243,7 +264,7 @@ export function createLinkServer({ origin, rpc, extraRedirects = [], now = () =>
     const a = await checkAuthRequest(q)
     if (!a.trusted) return html(400, errorPage({ nonce, message: 'طلب الربط هذا مو من مساعد معروف عندنا.' }), nonce)
     if (a.error) return { status: 302, headers: { Location: backWith(a.params, { error: a.error }), 'Cache-Control': 'no-store' }, body: '' }
-    return html(200, consentPage({ nonce, clientName: a.clientName, params: a.params, action: `${api}/authorize` }), nonce)
+    return html(200, consentPage({ nonce, clientName: a.clientName, params: a.params, action: `${api}/authorize`, wantsPropose: scopeHas(a.params.scope, PROPOSE_SCOPE) }), nonce)
   }
 
   async function authorizePost(body) {
@@ -254,9 +275,12 @@ export function createLinkServer({ origin, rpc, extraRedirects = [], now = () =>
     const pair = String(body.pair_code ?? '').replace(/\D/g, '')
     if (pair.length !== 9) return json(400, { error: 'bad_code' })
     const code = token(32)
+    // Reading is what a link is. Asking for changes is granted only when
+    // the assistant asked for it AND he left it allowed on this page.
+    const scope = scopeHas(a.params.scope, PROPOSE_SCOPE) && body.allow_propose === true ? SCOPES.join(' ') : SCOPE
     const r = await rpc('ml_authorize', {
       pair_code: pair, client_id: a.params.client_id, redirect_uri: a.params.redirect_uri,
-      challenge: a.params.code_challenge, resource: a.params.resource || mcpUrl, scope: SCOPE, code, ttl: CODE_TTL,
+      challenge: a.params.code_challenge, resource: a.params.resource || mcpUrl, scope, code, ttl: CODE_TTL,
     })
     if (!r.ok) return json(r.error === 'throttled' ? 429 : 400, { error: r.error === 'throttled' ? 'throttled' : r.error === 'bad_code' ? 'bad_code' : 'invalid_request' })
     return json(200, { redirect: backWith(a.params, { code }) })
@@ -298,7 +322,13 @@ export function createLinkServer({ origin, rpc, extraRedirects = [], now = () =>
     const ok = await read({ mode: 'check' })
     if (!ok.ok) return json(401, { error: 'invalid_token' }, challenge('invalid_token'))
     if (req.body === undefined) return json(400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
-    const out = await handleMcp({ message: req.body, headers: req.headers, read, now: now() })
+    // Requests for a change: filed, read back and taken back with the same token. Nothing here settles one.
+    const requests = {
+      file: (data, ttl) => rpc('ml_request_new', { access_token, id: token(12), data, ttl }),
+      list: (limit) => rpc('ml_request_list', { access_token, limit }),
+      withdraw: (id) => rpc('ml_request_withdraw', { access_token, id }),
+    }
+    const out = await handleMcp({ message: req.body, headers: req.headers, read, requests, scope: ok.scope || SCOPE, now: now() })
     if (out.auth) return json(401, { error: 'invalid_token' }, challenge('invalid_token'))
     if (!out.body) return { status: out.status, headers: { 'Cache-Control': 'no-store' }, body: '' }
     return json(out.status, out.body)

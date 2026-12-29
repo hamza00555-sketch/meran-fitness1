@@ -39,17 +39,18 @@ export async function rig({ extraRedirects = [], schema, clock } = {}) {
     post: (route, extra = {}) => call('POST', `link/${route}`, { body: { link_id: id, device_key: key, ...(route === 'start' ? { owner_key: owner } : null), ...extra } }),
   })
   // The assistant's side of OAuth, as ChatGPT would run it.
-  async function connect(pairCode, { name = 'ChatGPT' } = {}) {
+  // `scope`: what the assistant asks for; `allowPropose`: whether he leaves «يقترح تغييرات» ticked on Meran's page.
+  async function connect(pairCode, { name = 'ChatGPT', scope = SCOPE, allowPropose = false } = {}) {
     const reg = await call('POST', 'register', { body: { client_name: name, redirect_uris: [CALLBACK], token_endpoint_auth_method: 'none' } })
     assert.equal(reg.status, 201)
     const { verifier, challenge } = pkce()
     const params = {
       response_type: 'code', client_id: reg.json.client_id, redirect_uri: CALLBACK, state: 'st-1',
-      code_challenge: challenge, code_challenge_method: 'S256', scope: SCOPE, resource: `${ORIGIN}/mcp`,
+      code_challenge: challenge, code_challenge_method: 'S256', scope, resource: `${ORIGIN}/mcp`,
     }
     const page = await call('GET', 'authorize', { query: params })
     assert.equal(page.status, 200)
-    const ans = await call('POST', 'authorize', { body: { ...params, decision: 'allow', pair_code: pairCode } })
+    const ans = await call('POST', 'authorize', { body: { ...params, decision: 'allow', pair_code: pairCode, allow_propose: allowPropose } })
     if (!ans.json?.redirect) return { failed: ans, params, verifier, client_id: reg.json.client_id }
     const back = new URL(ans.json.redirect)
     const tok = await call('POST', 'token', { body: {

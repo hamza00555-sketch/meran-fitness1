@@ -104,6 +104,10 @@ export const PER_USER_KEYS = [
   // (src/assistantLink/link.js). New in the redesign. A wipe ends the
   // link first (queueRevokeBeforeWipe) so no copy is orphaned on the server.
   'meran_assistant_link',
+  // Weights the linked assistant asked for today and he approved before
+  // starting (src/assistantLink/requests.js PREP_KEY): written on today's
+  // session as it starts, dropped the day after. New in the redesign.
+  'meran_assistant_prep',
 ]
 
 export const deleteUserData = (id) => {

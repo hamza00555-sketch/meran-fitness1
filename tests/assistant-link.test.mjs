@@ -34,7 +34,7 @@ globalThis.localStorage = {
 
 const { cleanWorkout, SHARED_KEYS, NOT_RECORDED } = await import('../server/assistant-link/shape.js')
 const { createLinkServer, unconfigured, redirectAllowed, CHATGPT_REDIRECTS, routeOf } = await import('../server/assistant-link/core.js')
-const { TOOLS, MODERN, SCOPE } = await import('../server/assistant-link/mcp.js')
+const { TOOLS, MODERN, SCOPE, REQUEST_TOOLS } = await import('../server/assistant-link/mcp.js')
 const { localStore } = await import('../scripts/assistant-link-pglite.mjs')
 const { projectSession, planSync } = await import('../src/assistantLink/project.js')
 const { PER_USER_KEYS, GLOBAL_KEYS, switchUser } = await import('../src/utils.js')
@@ -202,7 +202,7 @@ test('the whole link: phone starts it, the assistant signs in with the code type
   // No token: the server says how to sign in, and gives nothing.
   const anon = await t.mcp(null, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
   assert.equal(anon.status, 401)
-  assert.match(anon.headers['WWW-Authenticate'], /^Bearer resource_metadata="https:\/\/meran\.example\/\.well-known\/oauth-protected-resource\/mcp", scope="workouts\.read"/)
+  assert.match(anon.headers['WWW-Authenticate'], /^Bearer resource_metadata="https:\/\/meran\.example\/\.well-known\/oauth-protected-resource\/mcp", scope="workouts\.read changes\.propose"/)
   const junk = await t.mcp('not-a-token', { jsonrpc: '2.0', id: 1, method: 'tools/list' })
   assert.equal(junk.status, 401)
 
@@ -230,11 +230,13 @@ test('the whole link: phone starts it, the assistant signs in with the code type
 
   // The tools: the two he linked with, then the plan's two and the running session's — all read-only.
   const list = await t.mcp(c.access, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
-  assert.deepEqual(list.json.result.tools.map(x => x.name), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule', 'get_active_workout'])
+  assert.deepEqual(list.json.result.tools.map(x => x.name), ['get_latest_workout', 'list_workouts_since', 'get_today_plan', 'get_upcoming_schedule', 'get_active_workout', 'propose_plan_edit', 'propose_new_plan', 'propose_today_weights', 'propose_settings', 'list_change_requests', 'withdraw_change_request'])
   for (const x of list.json.result.tools) {
-    assert.equal(x.annotations.readOnlyHint, true)
+    // Reads are reads; the rest file a request he must approve in the app — and none is destructive.
+    const files = REQUEST_TOOLS.includes(x.name)
+    assert.equal(x.annotations.readOnlyHint, !files, x.name)
     assert.equal(x.annotations.destructiveHint, false)
-    assert.deepEqual(x.securitySchemes, [{ type: 'oauth2', scopes: [SCOPE] }], 'every tool is under the one scope he granted')
+    assert.deepEqual(x.securitySchemes, [{ type: 'oauth2', scopes: [files ? 'changes.propose' : SCOPE] }], 'a read is under the scope he granted; asking for a change needs the one he may add')
   }
 
   const latest = await t.tool(c.access, 'get_latest_workout')
@@ -286,8 +288,15 @@ test('the assistant\'s token reads and does nothing else', async () => {
   const c = await t.connect((await ph.post('pair')).json.code)
 
   // No tool writes.
-  assert.equal(TOOLS.length, 5)
-  for (const x of TOOLS) assert.match(x.name, /^(get|list)_/, `${x.name} reads`)
+  assert.equal(TOOLS.length, 11)
+  for (const x of TOOLS) assert.match(x.name, REQUEST_TOOLS.includes(x.name) ? /^(propose|withdraw)_/ : /^(get|list)_/, `${x.name} reads, or files a request`)
+  // This link was granted reading only: the tools that file a request say so and file nothing.
+  for (const name of REQUEST_TOOLS) {
+    const r = await t.tool(c.access, name, { id: 'abcdefgh', changes: [{ op: 'remove', day: 'Push', exercise: 'Bench Press' }], plan: { days: [{ name: 'A', exercises: [{ name: 'Bench Press' }] }] }, exercises: [{ name: 'Bench Press', weight: 60 }], skip_today: true })
+    assert.equal(r.raw.result.isError, true, `${name} on a read-only link`)
+    assert.match(r.raw.result.content[0].text, /may only read/)
+  }
+  assert.equal(Number((await t.store.db.query('select count(*) as n from meran_link.requests')).rows[0].n), 0, 'and nothing was filed')
   for (const name of ['delete_workout', 'update_workout', 'add_workout', 'log_set']) {
     const r = await t.tool(c.access, name, { id: '1' })
     assert.equal(r.raw.error.code, -32602, `${name} is not a tool`)

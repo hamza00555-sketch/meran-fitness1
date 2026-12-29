@@ -18,9 +18,17 @@ import { setCounts, setVolume } from './sets.js'
 //
 // tone: '' (ink) · 'streak' · 'rest' · 'raise' — the colour that already
 // means that thing in the app, nothing else.
-export const APP_VERSION = '3.18'
+export const APP_VERSION = '3.19'
 
 export const WHATS_NEW = [
+  {
+    version: '3.19', date: '2026-12-29',
+    items: [
+      { icon: 'ListChecks', title: 'مساعدك يقترح، وأنت توافق', line: 'لو سمحت له وقت الربط: يطلب تعديل خطتك أو أوزان حصة اليوم أو إعداداتك، ويطلع لك الطلب هنا.' },
+      { icon: 'ShieldCheck', title: 'ما ينطبق شي بدونك', line: 'كل طلب ينتظر «وافق» منك، وما يقدر يطلب شي على سجلك المحفوظ.' },
+      { icon: 'ArrowsClockwise', title: 'يحتاج ربط جديد', line: 'شيل مران من ChatGPT وأضفه من جديد، وخل «ويقترح تغييرات» معلّمة في صفحة مران.' },
+    ],
+  },
   {
     version: '3.18', date: '2026-12-28',
     items: [
